@@ -12,8 +12,30 @@ A libadwaita app, distributed as a `.flatpak` bundle on GitHub Releases, is plan
 
 ## Status
 
-Early development. Talking to the keyboard is not implemented yet. For now, `ctrl87 inspect <file>` checks an ABIN
-firmware image or a 1 MiB flash dump offline, the way the keyboard's bootloader would.
+Early development. The `ctrl87` CLI can:
+
+- `ctrl87 status`: show what is connected (vendor firmware, Ctrl87 firmware, or the ROM loader).
+- `ctrl87 dump -o flash.bin`: restart the keyboard into its ROM loader, save the whole 1 MiB flash (read twice and
+  compared), and restart it into its firmware.
+- `ctrl87 enter-loader` / `ctrl87 leave-loader`: enter and leave the ROM loader.
+- `ctrl87 inspect <file>`: check an ABIN firmware image or a flash dump offline, the way the bootloader would.
+
+Flashing is not implemented yet.
+
+The ROM loader needs NationalChip's RAM loader, which cannot be redistributed. The first time it is needed, the tool
+downloads NationalChip's public flash tool `bootx` v1.13.9 and extracts it (pinned by SHA-256), or extracts it from a
+`bootx_v1.13.9.zip` you pass with `--bootx-zip`.
+
+## USB access on Linux
+
+Install [the udev rules](crates/ctrl87-core/udev/70-ctrl87-flasher.rules) once:
+
+```sh
+sudo cp crates/ctrl87-core/udev/70-ctrl87-flasher.rules /etc/udev/rules.d/
+sudo udevadm control --reload && sudo udevadm trigger
+```
+
+If they are missing, the tool prints the command to install them.
 
 ## Safety
 

@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use crate::api::{CancelToken, Phase, Progress, Transport};
-use crate::flashmap;
+use crate::flashmap::{self, LOADER_EXIT_SECTOR};
 use crate::{Error, Result};
 
 /// Bytes per `dump` call: progress and cancellation happen between calls.
@@ -43,6 +43,26 @@ pub fn full_dump<T: Transport + ?Sized>(
         return Err(Error::ReadMismatch(run));
     }
     Ok(first)
+}
+
+/// Clears the loader's boot mode 3, so that the next reset boots the firmware instead of the loader.
+///
+/// Stage 2 clears it on every successful `download`, so after a read-only session this rewrites one erased sector
+/// ([`LOADER_EXIT_SECTOR`]) with `0xFF`: the flash content does not change. If that sector is not erased on this
+/// keyboard, nothing is written.
+pub fn clear_boot_mode<T: Transport + ?Sized>(transport: &mut T) -> Result<()> {
+    let sector = LOADER_EXIT_SECTOR;
+    let mut current = vec![0; (sector.end - sector.start) as usize];
+    transport.dump(sector.start, &mut current)?;
+    if current.iter().any(|&b| b != 0xFF) {
+        return Err(Error::ExitSectorInUse);
+    }
+    transport.download(sector.start, &current)?;
+    transport.dump(sector.start, &mut current)?;
+    if current.iter().any(|&b| b != 0xFF) {
+        return Err(Error::VerifyFailed(sector));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -114,5 +134,19 @@ mod tests {
         let mut dev = Flaky { inner: device(), reads: 0 };
         let err = full_dump(&mut dev, &mut NoProgress, &CancelToken::new()).unwrap_err();
         assert!(matches!(err, Error::ReadMismatch(r) if r == (0x5_0000..0x5_1000)));
+    }
+
+    #[test]
+    fn clear_boot_mode_rewrites_only_an_erased_exit_sector() {
+        let mut flash = device().flash().to_vec();
+        flash[0xD0000..0xD1000].fill(0xFF);
+        let mut dev = MockLoader::new(flash.clone()).unwrap();
+        clear_boot_mode(&mut dev).unwrap();
+        assert_eq!(dev.downloads().to_vec(), vec![0xD0000..0xD1000]);
+        assert_eq!(dev.flash(), flash);
+
+        let mut used = device();
+        assert!(matches!(clear_boot_mode(&mut used), Err(Error::ExitSectorInUse)));
+        assert!(used.downloads().is_empty());
     }
 }

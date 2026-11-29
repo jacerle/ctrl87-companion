@@ -229,6 +229,13 @@ pub trait StageSource {
     fn load(&self) -> Result<Container>;
 }
 
+/// An already obtained loader, e.g. fetched before the keyboard is touched.
+impl StageSource for Container {
+    fn load(&self) -> Result<Container> {
+        Ok(self.clone())
+    }
+}
+
 /// NationalChip's loader: from the cache, else downloaded from NationalChip, extracted, and cached.
 #[derive(Debug, Clone)]
 pub struct NationalChipDownload {

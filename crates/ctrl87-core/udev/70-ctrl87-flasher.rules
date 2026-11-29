@@ -1,0 +1,9 @@
+# Ctrl87 Flasher: USB access for the logged-in desktop user (uaccess), without sudo.
+# Install to /etc/udev/rules.d/70-ctrl87-flasher.rules, then: udevadm control --reload && udevadm trigger
+
+# The CTRL87's ROM loader ("X-Loader", NationalChip boot-ROM VID 0xA700): backup and flashing.
+SUBSYSTEM=="usb", ATTRS{idVendor}=="a700", ATTRS{idProduct}=="0002", TAG+="uaccess"
+# Vendor firmware (36b0:2009): its HID interface, to ask it to restart into the loader.
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="36b0", ATTRS{idProduct}=="2009", TAG+="uaccess"
+# Ctrl87 firmware (1209:0001): its console, to ask it to restart into the loader and to read its version.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0001", TAG+="uaccess"

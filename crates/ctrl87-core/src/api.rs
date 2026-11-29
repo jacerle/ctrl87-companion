@@ -24,6 +24,28 @@ pub trait Transport {
     fn download(&mut self, offset: u32, data: &[u8]) -> Result<()>;
 }
 
+/// One keyboard model: how to find it, get it into its loader, and open and close a flash session.
+///
+/// The generic parts of this crate ([`Transport`], [`crate::ops`], [`crate::abin`]) work with any profile; a frontend
+/// for another keyboard implements this trait.
+pub trait KeyboardProfile {
+    /// What is connected, as shown to the user.
+    type State: std::fmt::Display;
+    /// An open flash session.
+    type Session: Transport;
+
+    /// Finds the connected keyboard.
+    fn detect(&self) -> Result<Self::State>;
+
+    /// Restarts the keyboard into its loader, if it is not there already.
+    fn enter_loader(&self, state: &Self::State) -> Result<()>;
+
+    /// Opens a flash session with the keyboard in its loader.
+    fn open_session(&self) -> Result<Self::Session>;
+
+    /// Ends a session and restarts the keyboard into its firmware.
+    fn close_session(&self, session: Self::Session) -> Result<()>;
+}
 /// What a long-running operation is currently doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

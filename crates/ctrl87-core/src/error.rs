@@ -50,6 +50,18 @@ pub enum Error {
     /// No X-Loader (`a700:0002`) is connected.
     #[error("no keyboard in loader mode (a700:0002) found")]
     NoLoader,
+    /// More than one CTRL87 (in any mode) is connected.
+    #[error("more than one CTRL87 is connected; connect only the one to work on")]
+    SeveralDevices,
+    /// No keyboard to restart into the loader: the user has to enter it by hand.
+    #[error("no CTRL87 found to restart into the loader. {}", crate::device::MANUAL_ENTRY)]
+    ManualLoaderEntry,
+    /// The sector used to leave the loader cleanly is not erased on this keyboard, so it is not rewritten.
+    #[error("flash sector 0xD0000 is in use on this keyboard; leave the loader by unplugging it and switching it off")]
+    ExitSectorInUse,
+    /// What was read back after a write differs from what was written.
+    #[error("verification failed: {:#x}..{:#x} does not hold what was written", .0.start, .0.end)]
+    VerifyFailed(Range<u32>),
     /// The OS refused access to a USB device; on Linux the udev rules are missing.
     #[error("no permission to open the USB device {0}; install the udev rules")]
     UsbPermission(String),

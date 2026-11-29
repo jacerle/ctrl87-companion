@@ -1,0 +1,3 @@
+/target
+# Flash dumps and vendor files are never committed.
+*.bin

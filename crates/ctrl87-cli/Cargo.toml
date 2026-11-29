@@ -1,0 +1,19 @@
+[package]
+name = "ctrl87-cli"
+description = "Command-line frontend for ctrl87-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ctrl87"
+path = "src/main.rs"
+
+[dependencies]
+ctrl87-core.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

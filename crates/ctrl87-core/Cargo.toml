@@ -1,0 +1,15 @@
+[package]
+name = "ctrl87-core"
+description = "Backup, asset extraction and flashing for the Focus Lab CTRL87 running Ctrl87 (RMK) firmware"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+crc32fast.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

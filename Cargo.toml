@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/ctrl87-core", "crates/ctrl87-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/jacerle/ctrl87-flasher"
+
+[workspace.dependencies]
+ctrl87-core = { path = "crates/ctrl87-core" }
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+# Flash offsets and addresses are written as the research docs write them (0x78000, 0x13048E3C).
+unreadable_literal = "allow"

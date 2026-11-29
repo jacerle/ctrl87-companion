@@ -47,6 +47,38 @@ pub enum Error {
         /// The flash size in bytes.
         expected: u32,
     },
+    /// No X-Loader (`a700:0002`) is connected.
+    #[error("no keyboard in loader mode (a700:0002) found")]
+    NoLoader,
+    /// The OS refused access to a USB device; on Linux the udev rules are missing.
+    #[error("no permission to open the USB device {0}; install the udev rules")]
+    UsbPermission(String),
+    /// A USB operation failed.
+    #[error("USB: {0}")]
+    Usb(String),
+    /// The device did not answer in time.
+    #[error("timed out waiting for {0}")]
+    Timeout(String),
+    /// The device answered something the protocol does not allow at this point.
+    #[error("unexpected answer from the loader: {0}")]
+    Protocol(String),
+    /// The device reported a failure (`FAIL` and its reason).
+    #[error("the loader reported a failure: {0}")]
+    DeviceFailed(String),
+    /// Two reads of the same range differ: the USB link or the flash is unreliable.
+    #[error("two reads of {:#x}..{:#x} differ", .0.start, .0.end)]
+    ReadMismatch(Range<u32>),
+    /// The stage loader could not be obtained or is not the expected one.
+    #[error("stage loader: {0}")]
+    StageLoader(String),
+    /// File system I/O.
+    #[error("{context}: {source}")]
+    Io {
+        /// What was being done, usually with the path.
+        context: String,
+        /// The underlying error.
+        source: std::io::Error,
+    },
 }
 
 /// `Result` with [`Error`].

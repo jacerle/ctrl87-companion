@@ -55,7 +55,7 @@ pub fn check_in_flash(range: &Range<u32>, size: u32) -> Result<()> {
 
 /// Fails unless both ends of `range` are on sector boundaries.
 pub fn check_aligned(range: &Range<u32>) -> Result<()> {
-    if range.start % SECTOR != 0 || range.end % SECTOR != 0 {
+    if !range.start.is_multiple_of(SECTOR) || !range.end.is_multiple_of(SECTOR) {
         return Err(Error::Unaligned(range.clone()));
     }
     Ok(())

@@ -8,11 +8,16 @@
 //! - [`flashmap`]: the 1 MiB SPI flash layout, write guards, and the bootloader's bank choice.
 //! - [`api`]: the contracts between this crate, the device, and frontends.
 //! - [`mock`]: an in-memory device for tests and hardware-free frontend development.
+//! - [`stage`]: the RAM loader the ROM runs, obtained from NationalChip's flash tool.
+//! - [`xloader`]: the chip's USB boot ROM protocol, a [`api::Transport`] over USB.
+//! - [`ops`]: whole operations (full dump) with progress and cancellation.
 
 pub mod abin;
 pub mod api;
 pub mod error;
 pub mod flashmap;
 pub mod mock;
-
+pub mod ops;
+pub mod stage;
+pub mod xloader;
 pub use error::{Error, Result};

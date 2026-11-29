@@ -5,7 +5,7 @@ members = ["crates/ctrl87-core", "crates/ctrl87-cli"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/jacerle/ctrl87-flasher"
 
@@ -13,7 +13,11 @@ repository = "https://github.com/jacerle/ctrl87-flasher"
 ctrl87-core = { path = "crates/ctrl87-core" }
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
+nusb = "0.2.9"
+sha2 = "0.11"
 thiserror = "2"
+ureq = "3.5"
+zip = { version = "7.3", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -24,3 +28,5 @@ module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 # Flash offsets and addresses are written as the research docs write them (0x78000, 0x13048E3C).
 unreadable_literal = "allow"
+doc_markdown = "allow"
+missing_panics_doc = "allow"

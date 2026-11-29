@@ -18,9 +18,14 @@ Early development. The `ctrl87` CLI can:
 - `ctrl87 dump -o flash.bin`: restart the keyboard into its ROM loader, save the whole 1 MiB flash (read twice and
   compared), and restart it into its firmware.
 - `ctrl87 enter-loader` / `ctrl87 leave-loader`: enter and leave the ROM loader.
+- `ctrl87 flash <image.bin>`: write a Ctrl87 firmware image into bank A (keymap storage and bank B are kept).
+- `ctrl87 install-vendor <0113.bin>`: put the vendor firmware into bank B, where Ctrl87 firmware reads its lighting
+  tables and display images from.
+- `ctrl87 restore <backup.bin>`: restore a full backup, except the boot area.
 - `ctrl87 inspect <file>`: check an ABIN firmware image or a flash dump offline, the way the bootloader would.
 
-Flashing is not implemented yet.
+Every write first saves the whole flash (`--backup-to`), shows which sectors change and which bank will boot, asks
+for confirmation (`--yes` skips it), writes only the sectors that differ, and reads them back.
 
 The ROM loader needs NationalChip's RAM loader, which cannot be redistributed. The first time it is needed, the tool
 downloads NationalChip's public flash tool `bootx` v1.13.9 and extracts it (pinned by SHA-256), or extracts it from a

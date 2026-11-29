@@ -62,6 +62,9 @@ pub enum Error {
     /// What was read back after a write differs from what was written.
     #[error("verification failed: {:#x}..{:#x} does not hold what was written", .0.start, .0.end)]
     VerifyFailed(Range<u32>),
+    /// The bootloader would not boot the intended firmware after this write; nothing was written.
+    #[error("refusing to write: {0}")]
+    WouldNotBoot(String),
     /// The OS refused access to a USB device; on Linux the udev rules are missing.
     #[error("no permission to open the USB device {0}; install the udev rules")]
     UsbPermission(String),

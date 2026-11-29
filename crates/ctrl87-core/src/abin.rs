@@ -113,6 +113,16 @@ pub fn parse(img: &[u8]) -> Result<Header, AbinError> {
     })
 }
 
+/// Sets `bin_boot_ver` and reseals the header. The vendor's own update path does the same when it stores an image in
+/// the inactive bank.
+///
+/// # Panics
+/// If `img` is shorter than the header plus the header's payload length.
+pub fn set_boot_ver(img: &mut [u8], boot_ver: u32) {
+    img[OFF_BOOT_VER..OFF_BOOT_VER + 4].copy_from_slice(&boot_ver.to_le_bytes());
+    seal(img);
+}
+
 /// Recomputes the payload CRC, then the header CRC, in place.
 ///
 /// # Panics

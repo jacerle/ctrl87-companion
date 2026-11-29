@@ -14,6 +14,7 @@
 //! - [`device`]: finding the keyboard and restarting it into the loader.
 //! - [`profile`]: the CTRL87 as an [`api::KeyboardProfile`].
 //! - [`udev`]: the Linux udev rules the keyboard needs.
+//! - [`write`]: planning and executing flash writes (bank A, bank B, backup restore).
 
 pub mod abin;
 pub mod api;
@@ -25,5 +26,6 @@ pub mod ops;
 pub mod profile;
 pub mod stage;
 pub mod udev;
+pub mod write;
 pub mod xloader;
 pub use error::{Error, Result};

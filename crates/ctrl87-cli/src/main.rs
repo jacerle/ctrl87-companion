@@ -1,6 +1,6 @@
 //! `ctrl87`: the command-line frontend for `ctrl87-core`.
 
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -10,6 +10,7 @@ use ctrl87_core::api::{CancelToken, KeyboardProfile, Phase, Progress};
 use ctrl87_core::flashmap::{self, BANK_A_IMAGE, BANK_B, Bank, FLASH_SIZE};
 use ctrl87_core::profile::Ctrl87;
 use ctrl87_core::stage::{self, BootxZip, Cache, Container, NationalChipDownload, StageSource};
+use ctrl87_core::write::{self, WritePlan};
 use ctrl87_core::{device, ops, udev};
 
 type CliResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -57,6 +58,61 @@ enum Command {
         #[command(flatten)]
         stage: StageArgs,
     },
+    /// Flash a firmware image (a Ctrl87 release's ABIN `.bin`) into bank A.
+    ///
+    /// Only the sectors that change are written; RMK's storage (keymap, settings) and bank B are kept. The whole flash
+    /// is saved first (--backup-to).
+    Flash {
+        /// The ABIN image.
+        image: PathBuf,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+    /// Install vendor firmware (the vendor's update file, e.g. `0113.bin`) into bank B.
+    ///
+    /// Ctrl87 firmware reads its lighting tables and display images from vendor 1.13 in bank B. Bank A keeps booting.
+    InstallVendor {
+        /// The vendor's ABIN update file.
+        update_file: PathBuf,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+    /// Restore a full flash backup made by `dump`, except the boot area (0x0-0x2000), which is never written.
+    Restore {
+        /// The 1 MiB backup.
+        backup: PathBuf,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+}
+
+#[derive(clap::Args)]
+struct WriteArgs {
+    /// Do not ask for confirmation.
+    #[arg(long)]
+    yes: bool,
+    /// Where to save the whole flash before writing [default: ctrl87-backup-<unix time>.bin].
+    #[arg(long, value_name = "FILE")]
+    backup_to: Option<PathBuf>,
+    #[command(flatten)]
+    stage: StageArgs,
+}
+
+/// What a write command writes.
+enum Target {
+    BankA(Vec<u8>),
+    VendorBankB(Vec<u8>),
+    Restore(Vec<u8>),
+}
+
+impl Target {
+    fn plan(&self, current: &[u8]) -> ctrl87_core::Result<WritePlan> {
+        match self {
+            Self::BankA(image) => write::plan_bank_a(current, image),
+            Self::VendorBankB(file) => write::plan_vendor_bank_b(current, file),
+            Self::Restore(backup) => write::plan_restore(current, backup),
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -88,6 +144,11 @@ fn main() -> ExitCode {
         Command::EnterLoader => enter_loader(),
         Command::LeaveLoader { stage } => leave_loader(&stage),
         Command::Dump { output, force, stage } => dump(&output, force, &stage),
+        Command::Flash { image, write } => read_abin(&image).and_then(|d| write_cmd(&Target::BankA(d), &write)),
+        Command::InstallVendor { update_file, write } => {
+            read_abin(&update_file).and_then(|d| write_cmd(&Target::VendorBankB(d), &write))
+        }
+        Command::Restore { backup, write } => read_dump(&backup).and_then(|d| write_cmd(&Target::Restore(d), &write)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -132,16 +193,144 @@ fn dump(output: &Path, force: bool, stage: &StageArgs) -> CliResult {
     let mut session = keyboard.open_session()?;
     let mut progress = CliProgress { label: "", total: 0 };
     let data = ops::full_dump(&mut session, &mut progress, &CancelToken::new())?;
-    let sha = stage::sha256_hex(&data);
-    std::fs::write(output, &data).map_err(|e| format!("{}: {e}", output.display()))?;
-    let name = output.file_name().map_or_else(|| output.display().to_string(), |n| n.to_string_lossy().into_owned());
-    let sidecar = PathBuf::from(format!("{}.sha256", output.display()));
-    std::fs::write(&sidecar, format!("{sha}  {name}\n")).map_err(|e| format!("{}: {e}", sidecar.display()))?;
-    println!("saved {} (SHA-256 {sha})", output.display());
+    save_dump(output, &data)?;
     eprintln!("leaving the loader (rewrites the erased sector 0xD0000 with 0xFF to clear the boot mode)");
     keyboard.close_session(session)?;
     println!("the keyboard restarts into its firmware");
     Ok(())
+}
+
+/// Saves a dump and its `sha256sum`-style `.sha256` file.
+fn save_dump(output: &Path, data: &[u8]) -> CliResult {
+    let sha = stage::sha256_hex(data);
+    std::fs::write(output, data).map_err(|e| format!("{}: {e}", output.display()))?;
+    let name = output.file_name().map_or_else(|| output.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let sidecar = PathBuf::from(format!("{}.sha256", output.display()));
+    std::fs::write(&sidecar, format!("{sha}  {name}\n")).map_err(|e| format!("{}: {e}", sidecar.display()))?;
+    println!("saved {} (SHA-256 {sha})", output.display());
+    Ok(())
+}
+
+fn read_file(path: &Path) -> CliResult<Vec<u8>> {
+    Ok(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
+}
+
+/// An ABIN image, checked before the keyboard is touched.
+fn read_abin(path: &Path) -> CliResult<Vec<u8>> {
+    let data = read_file(path)?;
+    abin::parse(&data).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(data)
+}
+
+/// A full flash dump, checked before the keyboard is touched.
+fn read_dump(path: &Path) -> CliResult<Vec<u8>> {
+    let data = read_file(path)?;
+    if data.len() != FLASH_SIZE as usize {
+        return Err(
+            format!("{} is {:#x} bytes, not a {FLASH_SIZE:#x}-byte flash dump", path.display(), data.len()).into()
+        );
+    }
+    Ok(data)
+}
+
+fn write_cmd(target: &Target, args: &WriteArgs) -> CliResult {
+    let backup = args.backup_to.clone().unwrap_or_else(|| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        PathBuf::from(format!("ctrl87-backup-{now}.bin"))
+    });
+    if backup.exists() {
+        return Err(format!("{} exists; choose another --backup-to", backup.display()).into());
+    }
+    let keyboard = Ctrl87::new(args.stage.load()?);
+    let found = keyboard.detect()?;
+    eprintln!("found: {found}");
+    keyboard.enter_loader(&found)?;
+    let mut session = keyboard.open_session()?;
+    let mut progress = CliProgress { label: "", total: 0 };
+    let cancel = CancelToken::new();
+    let current = ops::full_dump(&mut session, &mut progress, &cancel)?;
+    save_dump(&backup, &current)?;
+
+    let plan = match target.plan(&current) {
+        Ok(plan) => plan,
+        Err(e) => {
+            keyboard.close_session(session)?;
+            return Err(e.into());
+        }
+    };
+    if plan.is_empty() {
+        keyboard.close_session(session)?;
+        println!("the keyboard already holds this; nothing written");
+        return Ok(());
+    }
+    describe(&plan);
+    if let Target::Restore(b) = target
+        && write::boot_area_differs(&current, b)
+    {
+        println!("note: the backup's boot area (0x0-0x2000) differs from the keyboard's; it is not written");
+    }
+    if !args.yes && !confirm()? {
+        keyboard.close_session(session)?;
+        println!("nothing written");
+        return Ok(());
+    }
+    if let Err(e) = write::execute(&mut session, &plan, &mut progress, &cancel) {
+        eprintln!(
+            "The write did not complete. The keyboard is still in the loader; run the command again, or restore the \
+             backup with `ctrl87 restore {}`.",
+            backup.display()
+        );
+        return Err(e.into());
+    }
+    keyboard.close_session(session)?;
+    println!("written and verified; the keyboard restarts into its firmware");
+    Ok(())
+}
+
+fn describe(plan: &WritePlan) {
+    println!("will erase and program {:#x} bytes:", plan.bytes());
+    for run in &plan.runs {
+        println!("  {:#08x}..{:#08x}  {}", run.start, run.end, region_name(run.start));
+    }
+    if let Some(banks) = &plan.boot.banks {
+        for bank in banks {
+            match &bank.image {
+                Ok(h) => println!("afterwards bank {:?}: valid, boot_ver {:#x}", bank.bank, h.boot_ver),
+                Err(e) => println!("afterwards bank {:?}: invalid ({e})", bank.bank),
+            }
+        }
+    }
+    if let Some(bank) = plan.boot.boots {
+        println!("the keyboard will boot bank {bank:?}");
+    }
+}
+
+fn region_name(offset: u32) -> &'static str {
+    use flashmap::{BANK_A, BANK_A_STORAGE, CUSTOM_PICTURE, GIF_FRAMES, KV_STORE, SETTINGS};
+    [
+        (BANK_A_STORAGE, "bank A, Ctrl87 firmware storage"),
+        (BANK_A, "bank A"),
+        (BANK_B, "bank B"),
+        (KV_STORE, "vendor key-value store (BLE pairing)"),
+        (SETTINGS, "vendor settings"),
+        (CUSTOM_PICTURE, "custom display picture"),
+        (GIF_FRAMES, "display GIF frames"),
+    ]
+    .into_iter()
+    .find(|(range, _)| range.contains(&offset))
+    .map_or("", |(_, name)| name)
+}
+
+fn confirm() -> CliResult<bool> {
+    println!(
+        "\nBefore writing: the USB cable is short and seated firmly, directly in the computer; the battery is charged; \
+         do not touch the keyboard until it restarts."
+    );
+    print!("Type 'write' to erase and program these sectors: ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim() == "write")
 }
 
 /// Progress as a percentage on one stderr line per phase.

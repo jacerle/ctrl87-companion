@@ -188,7 +188,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     rel_actions.append(&check_releases_btn);
     rel_actions.append(&flash_release_btn);
     let rel_action_row = adw::ActionRow::builder()
-        .title("Download & Flash from GitHub")
+        .title("Download and Flash from GitHub")
         .subtitle("Fetches from jacerle/Ctrl87, verifies SHA-256 and ABIN header before touching the keyboard")
         .build();
     rel_action_row.add_suffix(&rel_actions);
@@ -222,7 +222,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         .build();
     restore_row.add_suffix(&restore_btn);
 
-    let other_writes_group = adw::PreferencesGroup::builder().title("Bank B & Restore").build();
+    let other_writes_group = adw::PreferencesGroup::builder().title("Bank B and Restore").build();
     other_writes_group.add(&install_vendor_row);
     other_writes_group.add(&restore_row);
 
@@ -245,7 +245,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
 
     let assets_source_row = adw::ActionRow::builder()
         .title("Source File")
-        .subtitle("Open a 1 MiB flash dump or vendor 0113.bin to preview and export display & lighting assets")
+        .subtitle("Open a 1 MiB flash dump or vendor 0113.bin to preview and export display and lighting assets")
         .build();
     assets_source_row.add_suffix(&assets_btns);
 

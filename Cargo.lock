@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "ctrl87-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "ctrl87-core",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "ctrl87-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "ctrl87-gtk"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "ctrl87-core",
  "gtk4",

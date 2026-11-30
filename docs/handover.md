@@ -1,6 +1,6 @@
 # Handover: where we are and the next steps
 
-Last updated 2026-11-29 (M4 committed, not yet tested on hardware).
+Last updated 2026-11-30 (M4 verified on hardware; M5 next).
 
 ## Where things are now
 
@@ -22,7 +22,7 @@ Last updated 2026-11-29 (M4 committed, not yet tested on hardware).
 | M1 | `abin`, `flashmap`, `api`, `mock` | done |
 | M2 | `stage`, `xloader`, `ops::full_dump`, CLI `dump` | done; hardware: CLI dump byte-identical to `xloader.py` |
 | M3 | `device` (detect, enter loader), `ops::clear_boot_mode`, `profile::Ctrl87`, `udev`; CLI `status`/`enter-loader`/`leave-loader` | done; hardware: status shows M4 0.14, dump enters and leaves by itself |
-| M4 | `write` (plans for bank A, vendor in bank B, restore; execute + verify); CLI `flash`/`install-vendor`/`restore` | **code done, hardware check pending** |
+| M4 | `write` (plans for bank A, vendor in bank B, restore; execute + verify); CLI `flash`/`install-vendor`/`restore` | done; hardware: flashed 0.13 and back to 0.14, restore no-op byte-identical |
 | M5 | Asset extraction (display frames → PNG/GIF, lighting → JSON) | next |
 | M6 | GitHub release source | |
 | M7 | GTK/libadwaita app | |

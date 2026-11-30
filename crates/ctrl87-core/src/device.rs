@@ -110,16 +110,31 @@ pub fn enter_loader(state: &DeviceState) -> Result<()> {
     wait_for_loader(LOADER_APPEARS)
 }
 
-/// Waits until the ROM loader is connected.
+/// Waits until the ROM loader is connected and openable.
+///
+/// On Linux, a newly enumerated USB device appears in sysfs slightly before `udev` finishes applying `uaccess` ACLs,
+/// so `PermissionDenied` is retried briefly before failing with [`Error::UsbPermission`].
 pub fn wait_for_loader(timeout: Duration) -> Result<()> {
+    const UDEV_GRACE: Duration = Duration::from_secs(2);
     let deadline = Instant::now() + timeout;
+    let mut perm_deadline: Option<Instant> = None;
     loop {
-        let present = nusb::list_devices()
+        let info = nusb::list_devices()
             .wait()
             .map_err(usb)?
-            .any(|d| (d.vendor_id(), d.product_id()) == (xloader::VID, xloader::PID));
-        if present {
-            return Ok(());
+            .find(|d| (d.vendor_id(), d.product_id()) == (xloader::VID, xloader::PID));
+        if let Some(info) = info {
+            match info.open().wait() {
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == nusb::ErrorKind::PermissionDenied => {
+                    let pd = *perm_deadline.get_or_insert_with(|| (Instant::now() + UDEV_GRACE).min(deadline));
+                    if Instant::now() >= pd {
+                        return Err(Error::UsbPermission(format!("{:04x}:{:04x}", xloader::VID, xloader::PID)));
+                    }
+                }
+                Err(e) if matches!(e.kind(), nusb::ErrorKind::NotFound | nusb::ErrorKind::Disconnected) => {}
+                Err(e) => return Err(usb(e)),
+            }
         }
         if Instant::now() >= deadline {
             return Err(Error::Timeout("the loader (a700:0002) to appear".into()));

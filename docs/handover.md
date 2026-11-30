@@ -1,6 +1,6 @@
 # Handover: where we are and the next steps
 
-Last updated 2026-11-30 (M5 complete; M6 next).
+Last updated 2026-11-30 (M6 complete; M7 next).
 
 ## Where things are now
 
@@ -24,8 +24,8 @@ Last updated 2026-11-30 (M5 complete; M6 next).
 | M3 | `device` (detect, enter loader), `ops::clear_boot_mode`, `profile::Ctrl87`, `udev`; CLI `status`/`enter-loader`/`leave-loader` | done; hardware: status shows M4 0.14, dump enters and leaves by itself |
 | M4 | `write` (plans for bank A, vendor in bank B, restore; execute + verify); CLI `flash`/`install-vendor`/`restore` | done; hardware: flashed 0.13 and back to 0.14, restore no-op byte-identical |
 | M5 | Asset extraction (display frames → PNG/GIF, lighting → JSON) | done; 184/184 dump & 180/180 fw PNG/APNG pixel-identical to `c87-display-images.py` |
-| M6 | GitHub release source | next |
-| M7 | GTK/libadwaita app | |
+| M6 | GitHub release source | done; `releases` module + CLI `releases` and `flash --release <tag\|latest>` |
+| M7 | GTK/libadwaita app | next |
 | M8 | Flatpak bundle + release workflow | |
 
 The agreed design (grilling session, 2026-11-29): separate repo, core/CLI/GTK crates, blocking core API with

@@ -10,6 +10,7 @@ use ctrl87_core::api::{CancelToken, KeyboardProfile, Phase, Progress};
 use ctrl87_core::assets::{Fw113Source, display, lighting};
 use ctrl87_core::flashmap::{self, BANK_A_IMAGE, BANK_B, Bank, FLASH_SIZE};
 use ctrl87_core::profile::Ctrl87;
+use ctrl87_core::releases::{self, DEFAULT_REPO, GitHubReleases, ReleaseSource};
 use ctrl87_core::stage::{self, BootxZip, Cache, Container, NationalChipDownload, StageSource};
 use ctrl87_core::write::{self, WritePlan};
 use ctrl87_core::{device, ops, udev};
@@ -59,15 +60,31 @@ enum Command {
         #[command(flatten)]
         stage: StageArgs,
     },
-    /// Flash a firmware image (a Ctrl87 release's ABIN `.bin`) into bank A.
+    /// Flash a firmware image (a local ABIN `.bin` or a GitHub release via `--release`) into bank A.
     ///
     /// Only the sectors that change are written; RMK's storage (keymap, settings) and bank B are kept. The whole flash
     /// is saved first (--backup-to).
     Flash {
-        /// The ABIN image.
-        image: PathBuf,
+        /// Local ABIN image file (omit when using `--release`).
+        #[arg(required_unless_present = "release", conflicts_with = "release")]
+        image: Option<PathBuf>,
+        /// Download and flash a Ctrl87 GitHub release (`latest` or an exact tag like `v0.14`).
+        #[arg(long, value_name = "TAG")]
+        release: Option<String>,
+        /// GitHub repository (`owner/repo`) used with `--release`.
+        #[arg(long, default_value = DEFAULT_REPO)]
+        repo: String,
         #[command(flatten)]
         write: WriteArgs,
+    },
+    /// List Ctrl87 firmware releases published on GitHub.
+    Releases {
+        /// GitHub repository (`owner/repo`).
+        #[arg(long, default_value = DEFAULT_REPO)]
+        repo: String,
+        /// Include pre-releases in the listing.
+        #[arg(long)]
+        include_prereleases: bool,
     },
     /// Install vendor firmware (the vendor's update file, e.g. `0113.bin`) into bank B.
     ///
@@ -165,7 +182,15 @@ fn main() -> ExitCode {
         Command::EnterLoader => enter_loader(),
         Command::LeaveLoader { stage } => leave_loader(&stage),
         Command::Dump { output, force, stage } => dump(&output, force, &stage),
-        Command::Flash { image, write } => read_abin(&image).and_then(|d| write_cmd(&Target::BankA(d), &write)),
+        Command::Flash { image, release, repo, write } => {
+            let data = match (image, release) {
+                (Some(path), None) => read_abin(&path),
+                (None, Some(tag)) => download_release(&repo, &tag),
+                _ => unreachable!("clap enforces exactly one of image or --release"),
+            };
+            data.and_then(|d| write_cmd(&Target::BankA(d), &write))
+        }
+        Command::Releases { repo, include_prereleases } => list_releases(&repo, include_prereleases),
         Command::InstallVendor { update_file, write } => {
             read_abin(&update_file).and_then(|d| write_cmd(&Target::VendorBankB(d), &write))
         }
@@ -429,6 +454,36 @@ fn print_header(h: &Header, indent: &str) {
     println!("{indent}entry       {:#010x}", h.entry);
     println!("{indent}load        {:#010x}", h.load_addr);
     println!("{indent}build stamp {:#010x}", h.build_stamp);
+}
+
+fn github_source(repo: &str) -> GitHubReleases {
+    let token = std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty());
+    GitHubReleases::new(repo).with_token(token)
+}
+
+fn list_releases(repo: &str, include_prereleases: bool) -> CliResult {
+    let all = github_source(repo).list()?;
+    let shown: Vec<_> = all.iter().filter(|r| include_prereleases || !r.prerelease).collect();
+    if shown.is_empty() {
+        println!("no firmware releases found in {repo}");
+        return Ok(());
+    }
+    for r in shown {
+        let date = r.published_at.as_deref().and_then(|s| s.get(..10)).unwrap_or("----------");
+        let pre = if r.prerelease { " [prerelease]" } else { "" };
+        println!("{:<14} {}  {} ({} bytes){pre}", r.tag, date, r.asset.name, r.asset.size);
+    }
+    Ok(())
+}
+
+fn download_release(repo: &str, selector: &str) -> CliResult<Vec<u8>> {
+    let source = github_source(repo);
+    let all = source.list()?;
+    let rel = releases::find_release(&all, selector)?;
+    eprintln!("downloading {} ({}, {} bytes) from {repo}…", rel.tag, rel.asset.name, rel.asset.size);
+    let bytes = source.download(rel)?;
+    eprintln!("verified {} (SHA-256 {})", rel.asset.name, stage::sha256_hex(&bytes));
+    Ok(bytes)
 }
 
 fn extract(source: &Path, out: &Path, scale: u32, write_gif: bool, list: bool) -> CliResult {

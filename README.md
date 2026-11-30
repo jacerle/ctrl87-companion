@@ -18,7 +18,8 @@ Early development. The `ctrl87` CLI can:
 - `ctrl87 dump -o flash.bin`: restart the keyboard into its ROM loader, save the whole 1 MiB flash (read twice and
   compared), and restart it into its firmware.
 - `ctrl87 enter-loader` / `ctrl87 leave-loader`: enter and leave the ROM loader.
-- `ctrl87 flash <image.bin>`: write a Ctrl87 firmware image into bank A (keymap storage and bank B are kept).
+- `ctrl87 flash <image.bin>` / `ctrl87 flash --release <tag|latest>`: write a Ctrl87 firmware image (local file or GitHub release) into bank A (keymap storage and bank B are kept).
+- `ctrl87 releases`: list Ctrl87 firmware releases published on GitHub.
 - `ctrl87 install-vendor <0113.bin>`: put the vendor firmware into bank B, where Ctrl87 firmware reads its lighting
   tables and display images from.
 - `ctrl87 restore <backup.bin>`: restore a full backup, except the boot area.

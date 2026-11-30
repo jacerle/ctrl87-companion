@@ -22,6 +22,7 @@ Early development. The `ctrl87` CLI can:
 - `ctrl87 install-vendor <0113.bin>`: put the vendor firmware into bank B, where Ctrl87 firmware reads its lighting
   tables and display images from.
 - `ctrl87 restore <backup.bin>`: restore a full backup, except the boot area.
+- `ctrl87 extract <source>`: extract display pictures/animations (PNG, APNG, GIF) and lighting tables/settings (JSON) from a flash dump or vendor `0113.bin`.
 - `ctrl87 inspect <file>`: check an ABIN firmware image or a flash dump offline, the way the bootloader would.
 
 Every write first saves the whole flash (`--backup-to`), shows which sectors change and which bank will boot, asks

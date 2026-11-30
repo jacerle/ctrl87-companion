@@ -1,6 +1,6 @@
 # Handover: where we are and the next steps
 
-Last updated 2026-11-30 (M4 verified on hardware; M5 next).
+Last updated 2026-11-30 (M5 complete; M6 next).
 
 ## Where things are now
 
@@ -23,8 +23,8 @@ Last updated 2026-11-30 (M4 verified on hardware; M5 next).
 | M2 | `stage`, `xloader`, `ops::full_dump`, CLI `dump` | done; hardware: CLI dump byte-identical to `xloader.py` |
 | M3 | `device` (detect, enter loader), `ops::clear_boot_mode`, `profile::Ctrl87`, `udev`; CLI `status`/`enter-loader`/`leave-loader` | done; hardware: status shows M4 0.14, dump enters and leaves by itself |
 | M4 | `write` (plans for bank A, vendor in bank B, restore; execute + verify); CLI `flash`/`install-vendor`/`restore` | done; hardware: flashed 0.13 and back to 0.14, restore no-op byte-identical |
-| M5 | Asset extraction (display frames → PNG/GIF, lighting → JSON) | next |
-| M6 | GitHub release source | |
+| M5 | Asset extraction (display frames → PNG/GIF, lighting → JSON) | done; 184/184 dump & 180/180 fw PNG/APNG pixel-identical to `c87-display-images.py` |
+| M6 | GitHub release source | next |
 | M7 | GTK/libadwaita app | |
 | M8 | Flatpak bundle + release workflow | |
 

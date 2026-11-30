@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use ctrl87_core::abin::{self, Header};
 use ctrl87_core::api::{CancelToken, KeyboardProfile, Phase, Progress};
+use ctrl87_core::assets::{Fw113Source, display, lighting};
 use ctrl87_core::flashmap::{self, BANK_A_IMAGE, BANK_B, Bank, FLASH_SIZE};
 use ctrl87_core::profile::Ctrl87;
 use ctrl87_core::stage::{self, BootxZip, Cache, Container, NationalChipDownload, StageSource};
@@ -84,6 +85,26 @@ enum Command {
         #[command(flatten)]
         write: WriteArgs,
     },
+    /// Extract display pictures/animations (PNG, APNG, GIF) and lighting tables/settings (JSON) from vendor fw 1.13.
+    ///
+    /// SOURCE is either a 1 MiB flash dump (which also extracts the user's custom display picture, GIF frames, saved
+    /// lighting settings, and custom key-lighting profiles) or the vendor update file (`0113.bin`).
+    Extract {
+        /// A 1 MiB flash dump or vendor fw 1.13 update file (`0113.bin`).
+        source: PathBuf,
+        /// Directory to write extracted assets into (`display/` and `lighting.json`).
+        #[arg(short, long, default_value = "ctrl87-assets")]
+        out: PathBuf,
+        /// Pixels per LED cell for display PNG/GIF renders.
+        #[arg(long, default_value_t = 24)]
+        scale: u32,
+        /// Write PNG/APNG only, skipping animated GIFs.
+        #[arg(long)]
+        no_gif: bool,
+        /// List available display groups and lighting info without writing files.
+        #[arg(long)]
+        list: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -149,6 +170,7 @@ fn main() -> ExitCode {
             read_abin(&update_file).and_then(|d| write_cmd(&Target::VendorBankB(d), &write))
         }
         Command::Restore { backup, write } => read_dump(&backup).and_then(|d| write_cmd(&Target::Restore(d), &write)),
+        Command::Extract { source, out, scale, no_gif, list } => extract(&source, &out, scale, !no_gif, list),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -407,4 +429,50 @@ fn print_header(h: &Header, indent: &str) {
     println!("{indent}entry       {:#010x}", h.entry);
     println!("{indent}load        {:#010x}", h.load_addr);
     println!("{indent}build stamp {:#010x}", h.build_stamp);
+}
+
+fn extract(source: &Path, out: &Path, scale: u32, write_gif: bool, list: bool) -> CliResult {
+    let data = read_file(source)?;
+    let fw = Fw113Source::parse(&data)?;
+    if list {
+        println!(
+            "fw 1.13 at file offset {:#X}; pixel map = 89 + 16 r + c: {}",
+            fw.base_offset(),
+            display::check_pixel_map(&fw)?
+        );
+        for group in display::extract_groups(&fw)? {
+            let non_empty = group.frames.iter().filter(|f| f.lit_pixels() > 0).count();
+            println!(
+                "{:<13} {:<6} {:>3} images, {:>3} with pixels  {}",
+                group.name,
+                group.format,
+                group.frames.len(),
+                non_empty,
+                group.location
+            );
+        }
+        let light = lighting::extract_lighting(&fw)?;
+        println!(
+            "lighting      json   hue wheel ({}), breath ({}), colours ({}), saved settings: {}, custom profiles: {}",
+            light.hue_wheel.len(),
+            light.breath_curve.len(),
+            light.colour_table.len(),
+            if light.saved_settings.is_some() { "yes" } else { "no" },
+            light.custom_profiles.as_ref().map_or(0, Vec::len),
+        );
+        return Ok(());
+    }
+
+    let display_dir = out.join("display");
+    let report = display::write_display_assets(&fw, &display_dir, display::RenderOptions { scale, write_gif })?;
+    let lighting_path = out.join("lighting.json");
+    lighting::write_lighting_json(&fw, &lighting_path)?;
+    println!(
+        "extracted {} display files ({}) and {} to {}",
+        report.files_written,
+        report.groups.join(", "),
+        lighting_path.display(),
+        out.display()
+    );
+    Ok(())
 }

@@ -86,6 +86,9 @@ pub enum Error {
     /// The stage loader could not be obtained or is not the expected one.
     #[error("stage loader: {0}")]
     StageLoader(String),
+    /// Asset extraction failed (source does not contain vendor fw 1.13, or encoding failed).
+    #[error("assets: {0}")]
+    Asset(String),
     /// File system I/O.
     #[error("{context}: {source}")]
     Io {

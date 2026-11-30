@@ -15,9 +15,11 @@
 //! - [`profile`]: the CTRL87 as an [`api::KeyboardProfile`].
 //! - [`udev`]: the Linux udev rules the keyboard needs.
 //! - [`write`]: planning and executing flash writes (bank A, bank B, backup restore).
+//! - [`assets`]: extracting display frames (PNG/APNG/GIF) and lighting tables (JSON) from vendor fw 1.13.
 
 pub mod abin;
 pub mod api;
+pub mod assets;
 pub mod device;
 pub mod error;
 pub mod flashmap;

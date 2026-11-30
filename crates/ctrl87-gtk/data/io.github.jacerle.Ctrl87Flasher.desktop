@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Ctrl87 Flasher
+Comment=Back up, extract assets from, and flash the Focus Lab CTRL87 keyboard
+Exec=ctrl87-flasher
+Icon=io.github.jacerle.Ctrl87Flasher
+Terminal=false
+Type=Application
+Categories=Utility;HardwareSettings;
+Keywords=keyboard;firmware;flash;rmk;ctrl87;
+StartupNotify=true

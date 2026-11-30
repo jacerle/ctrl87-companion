@@ -7,8 +7,9 @@ Back up, extract assets from, and flash the Focus Lab CTRL87 keyboard running
 |---|---|
 | `ctrl87-core` | All logic, no UI dependencies. Build your own frontend on it. |
 | `ctrl87-cli` | The `ctrl87` command-line tool. |
+| `ctrl87-gtk` | The `ctrl87-flasher` GTK 4 / libadwaita desktop app (`io.github.jacerle.Ctrl87Flasher`). |
 
-A libadwaita app, distributed as a `.flatpak` bundle on GitHub Releases, is planned.
+A `.flatpak` bundle on GitHub Releases is planned.
 
 ## Status
 

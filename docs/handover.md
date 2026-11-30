@@ -1,6 +1,6 @@
 # Handover: where we are and the next steps
 
-Last updated 2026-11-30 (M6 complete; M7 next).
+Last updated 2026-11-30 (M7 complete; M8 next).
 
 ## Where things are now
 
@@ -25,8 +25,8 @@ Last updated 2026-11-30 (M6 complete; M7 next).
 | M4 | `write` (plans for bank A, vendor in bank B, restore; execute + verify); CLI `flash`/`install-vendor`/`restore` | done; hardware: flashed 0.13 and back to 0.14, restore no-op byte-identical |
 | M5 | Asset extraction (display frames → PNG/GIF, lighting → JSON) | done; 184/184 dump & 180/180 fw PNG/APNG pixel-identical to `c87-display-images.py` |
 | M6 | GitHub release source | done; `releases` module + CLI `releases` and `flash --release <tag\|latest>` |
-| M7 | GTK/libadwaita app | next |
-| M8 | Flatpak bundle + release workflow | |
+| M7 | GTK/libadwaita app | done; `ctrl87-gtk` builds & passes clippy/tests in `org.gnome.Sdk//51` |
+| M8 | Flatpak bundle + release workflow | next |
 
 The agreed design (grilling session, 2026-11-29): separate repo, core/CLI/GTK crates, blocking core API with
 `Progress`/`CancelToken`, ROM X-Loader as the only transport, NationalChip loader downloaded or user-supplied (never

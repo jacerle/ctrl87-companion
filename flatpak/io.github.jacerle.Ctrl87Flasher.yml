@@ -1,0 +1,51 @@
+id: io.github.jacerle.Ctrl87Flasher
+runtime: org.gnome.Platform
+runtime-version: '51'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: ctrl87-flasher
+
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=all
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/ctrl87-flasher/.cargo
+
+modules:
+  - name: ctrl87-flasher
+    buildsystem: simple
+    build-commands:
+      - |
+        mkdir -p .cargo
+        cat > .cargo/config.toml <<'EOF'
+        [source.crates-io]
+        replace-with = "vendored-sources"
+        [source.vendored-sources]
+        directory = "vendor"
+        EOF
+      - cargo build --release --offline --locked -p ctrl87-gtk -p ctrl87-cli
+      - install -Dm755 target/release/ctrl87-flasher /app/bin/ctrl87-flasher
+      - install -Dm755 target/release/ctrl87 /app/bin/ctrl87
+      - install -Dm644 crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Flasher.desktop /app/share/applications/io.github.jacerle.Ctrl87Flasher.desktop
+      - install -Dm644 crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Flasher.metainfo.xml /app/share/metainfo/io.github.jacerle.Ctrl87Flasher.metainfo.xml
+      - install -Dm644 crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Flasher.svg /app/share/icons/hicolor/scalable/apps/io.github.jacerle.Ctrl87Flasher.svg
+      - install -Dm644 crates/ctrl87-core/udev/70-ctrl87-flasher.rules /app/share/ctrl87-flasher/70-ctrl87-flasher.rules
+    sources:
+      - type: dir
+        path: ..
+        skip:
+          - .git
+          - target
+          - flatpak-build
+          - flatpak-repo
+          - .flatpak-builder
+          - "*.bin"
+          - "*.bin.sha256"
+          - "*.flatpak"

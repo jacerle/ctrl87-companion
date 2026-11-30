@@ -1,6 +1,6 @@
 # Handover: where we are and the next steps
 
-Last updated 2026-11-30 (M7 complete; M8 next).
+Last updated 2026-11-30 (M0–M8 complete).
 
 ## Where things are now
 
@@ -26,7 +26,7 @@ Last updated 2026-11-30 (M7 complete; M8 next).
 | M5 | Asset extraction (display frames → PNG/GIF, lighting → JSON) | done; 184/184 dump & 180/180 fw PNG/APNG pixel-identical to `c87-display-images.py` |
 | M6 | GitHub release source | done; `releases` module + CLI `releases` and `flash --release <tag\|latest>` |
 | M7 | GTK/libadwaita app | done; `ctrl87-gtk` builds & passes clippy/tests in `org.gnome.Sdk//51` |
-| M8 | Flatpak bundle + release workflow | next |
+| M8 | Flatpak bundle + release workflow | done; `flatpak/build-bundle.sh` produces 1.7 MB `.flatpak` bundle, `.github/workflows/release.yml` ready |
 
 The agreed design (grilling session, 2026-11-29): separate repo, core/CLI/GTK crates, blocking core API with
 `Progress`/`CancelToken`, ROM X-Loader as the only transport, NationalChip loader downloaded or user-supplied (never

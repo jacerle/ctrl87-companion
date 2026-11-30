@@ -9,7 +9,7 @@ Back up, extract assets from, and flash the Focus Lab CTRL87 keyboard running
 | `ctrl87-cli` | The `ctrl87` command-line tool. |
 | `ctrl87-gtk` | The `ctrl87-flasher` GTK 4 / libadwaita desktop app (`io.github.jacerle.Ctrl87Flasher`). |
 
-A `.flatpak` bundle on GitHub Releases is planned.
+A `.flatpak` bundle is built via `./flatpak/build-bundle.sh` and published on GitHub Releases.
 
 ## Status
 
@@ -57,6 +57,13 @@ Flash dumps contain your BLE pairing keys and the vendor's copyrighted firmware.
 ```sh
 cargo build --release
 cargo test
+```
+
+To build a single-file `.flatpak` bundle locally (requires `flatpak-builder`, `org.gnome.Sdk//51`, and `org.freedesktop.Sdk.Extension.rust-stable//26.08`):
+
+```sh
+./flatpak/build-bundle.sh ctrl87-flasher.flatpak
+flatpak install --user ./ctrl87-flasher.flatpak
 ```
 
 ## License

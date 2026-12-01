@@ -209,8 +209,8 @@ pub fn decode_rgb565(raw: &[u8]) -> Frame {
 /// Verifies that fw 1.13's display pixel map (`0x130482A0`) equals `89 + 16 * r + c` for all 192 pixels.
 pub fn check_pixel_map(fw: &Fw113Source<'_>) -> Result<bool> {
     let raw = fw.read(PIXEL_MAP, ROWS * COLS * 2)?;
-    for (i, chunk) in raw.chunks_exact(2).enumerate() {
-        let got = u16::from_le_bytes([chunk[0], chunk[1]]);
+    for (i, &chunk) in raw.as_chunks::<2>().0.iter().enumerate() {
+        let got = u16::from_le_bytes(chunk);
         let want = u16::try_from(89 + i).expect("89 + 191 fits in u16");
         if got != want {
             return Ok(false);
@@ -340,7 +340,7 @@ pub fn extract_animations(fw: &Fw113Source<'_>, groups: &[Group]) -> Result<Vec<
 fn eyes_animation(fw: &Fw113Source<'_>) -> Result<Animation> {
     let seq = fw.read(EYES_SEQ, EYES_SEQ_LEN)?;
     let wheel_raw = fw.read(WHEEL, 256 * 3)?;
-    let wheel: Vec<[u8; 3]> = wheel_raw.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let wheel: Vec<[u8; 3]> = wheel_raw.as_chunks::<3>().0.to_vec();
 
     let mut frames = Vec::with_capacity(EYES_SEQ_LEN * 10);
     let mut phase: u8 = 0;
@@ -386,11 +386,10 @@ pub fn raster(frame: &Frame, scale: u32, gap: u32) -> RasterImage {
     let cols = u32::try_from(COLS).expect("16 fits u32");
     let rows = u32::try_from(ROWS).expect("12 fits u32");
     let mut out = RasterImage::filled(cols * scale, rows * scale, BG);
-    for r in 0..ROWS {
+    for (r, row) in frame.pixels.iter().enumerate() {
         let r_u32 = u32::try_from(r).expect("fits u32");
-        for c in 0..COLS {
+        for (c, &p) in row.iter().enumerate() {
             let c_u32 = u32::try_from(c).expect("fits u32");
-            let p = frame.pixels[r][c];
             let q = if p == [0, 0, 0] { OFF } else { p };
             for y in (r_u32 * scale + gap)..((r_u32 + 1) * scale - gap) {
                 for x in (c_u32 * scale + gap)..((c_u32 + 1) * scale - gap) {

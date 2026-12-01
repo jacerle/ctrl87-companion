@@ -86,7 +86,7 @@ mod tests {
         assert!(matches!(dev.download(0x3000, &[0; 0x800]), Err(Error::Unaligned(_))));
         assert!(matches!(dev.download(0xFF000, &[0; 0x2000]), Err(Error::OutOfFlash { .. })));
         assert!(matches!(dev.dump(0xFF800, &mut [0; 0x1000]), Err(Error::OutOfFlash { .. })));
-        assert!(dev.downloads().is_empty());
+        assert_eq!(dev.downloads(), []);
         assert!(matches!(MockLoader::new(vec![0; 0x1000]), Err(Error::FlashSize { .. })));
     }
 

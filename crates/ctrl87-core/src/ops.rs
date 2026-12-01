@@ -147,6 +147,6 @@ mod tests {
 
         let mut used = device();
         assert!(matches!(clear_boot_mode(&mut used), Err(Error::ExitSectorInUse)));
-        assert!(used.downloads().is_empty());
+        assert_eq!(used.downloads(), []);
     }
 }

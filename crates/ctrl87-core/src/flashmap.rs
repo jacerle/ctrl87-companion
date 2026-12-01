@@ -243,7 +243,7 @@ pub(crate) mod tests {
         wanted[0x4000] = 1; // sector 4
         wanted[0x57FF] = 1; // short sector 5
         assert_eq!(differing_sectors(0x2000, &current, &wanted), vec![0x2000..0x4000, 0x6000..0x8000]);
-        assert!(differing_sectors(0x2000, &current, &current).is_empty());
+        assert_eq!(differing_sectors(0x2000, &current, &current), Vec::new());
     }
 
     #[test]

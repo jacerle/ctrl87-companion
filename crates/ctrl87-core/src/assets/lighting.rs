@@ -247,7 +247,7 @@ fn opt_led(b: u8) -> Option<u8> {
 }
 
 fn rgb_list(bytes: &[u8]) -> Vec<[u8; 3]> {
-    bytes.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect()
+    bytes.as_chunks::<3>().0.to_vec()
 }
 
 fn opt_table<const OUTER: usize, const INNER: usize>(bytes: &[u8]) -> [[Option<u8>; INNER]; OUTER] {

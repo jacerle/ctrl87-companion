@@ -7,9 +7,10 @@
   <summary>Back up, extract assets from, and flash the Focus Lab CTRL87 keyboard</summary>
   <description>
     <p>
-      Ctrl87 Flasher backs up the Focus Lab CTRL87 keyboard's 1 MiB flash, extracts display pictures
-      and lighting tables from vendor firmware 1.13, and safely flashes Ctrl87 (RMK) firmware releases
-      into bank A with mandatory pre-write backups, sector-level write plans, and read-back verification.
+      Ctrl87 Flasher backs up the Focus Lab CTRL87 keyboard's 1 MiB flash, manages a local Asset Library
+      with stock and custom 16 × 12 display media, packs and flashes the Bank B Asset Partition, and safely
+      flashes Ctrl87 (RMK) firmware releases into Bank A with mandatory pre-write backups, sector-level write
+      plans, and read-back verification.
     </p>
   </description>
   <launchable type="desktop-id">io.github.jacerle.Ctrl87Flasher.desktop</launchable>

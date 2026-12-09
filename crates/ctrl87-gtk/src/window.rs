@@ -1,4 +1,4 @@
-//! Main `AdwApplicationWindow` with Keyboard, Flash, and Assets views.
+//! Main `AdwApplicationWindow` with Keyboard (plus Guided First-Time Setup), Flash, and Asset Manager views.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -7,19 +7,21 @@ use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ctrl87_core::api::CancelToken;
-use ctrl87_core::assets::display;
 use ctrl87_core::flashmap::FLASH_SIZE;
 use ctrl87_core::releases::Release;
 use ctrl87_core::{Error, abin, udev};
-use gtk4::{gdk, gio, glib};
+use gtk4::{gio, glib};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::worker::{self, LoadedAssets, UiEvent, WriteTarget};
+use crate::assets_view::{AssetManager, AssetManagerCallbacks};
+use crate::setup_dialog::SetupWizard;
+use crate::worker::{self, UiEvent, WriteTarget};
 
 /// Shared UI state held on the GTK main thread.
 struct UiState {
     window: adw::ApplicationWindow,
+    stack: adw::ViewStack,
     toast_overlay: adw::ToastOverlay,
     tx: Sender<UiEvent>,
     busy: Cell<bool>,
@@ -37,14 +39,9 @@ struct UiState {
     release_model: gtk4::StringList,
     release_combo: adw::ComboRow,
     flash_release_btn: gtk4::Button,
-    // Assets tab
-    loaded_assets: RefCell<Option<LoadedAssets>>,
-    assets_source_row: adw::ActionRow,
-    assets_lighting_row: adw::ActionRow,
-    group_model: gtk4::StringList,
-    group_combo: adw::ComboRow,
-    preview_picture: gtk4::Picture,
-    export_assets_btn: gtk4::Button,
+    // Asset Manager tab & Guided Setup wizard
+    asset_manager: RefCell<Option<Rc<AssetManager>>>,
+    active_wizard: RefCell<Option<Rc<SetupWizard>>>,
 }
 
 impl UiState {
@@ -61,6 +58,9 @@ impl UiState {
             self.progress_label.set_label(label);
             self.progress_bar.set_fraction(0.0);
         }
+        if let Some(mgr) = self.asset_manager.borrow().as_ref() {
+            mgr.sync_busy();
+        }
     }
 
     fn show_error(&self, err: &Error) {
@@ -76,30 +76,6 @@ impl UiState {
         dialog.add_response("ok", "OK");
         dialog.present(Some(&self.window));
     }
-
-    fn update_asset_preview(&self) {
-        let guard = self.loaded_assets.borrow();
-        let Some(loaded) = guard.as_ref() else {
-            self.preview_picture.set_paintable(gdk::Paintable::NONE);
-            return;
-        };
-        let idx = self.group_combo.selected() as usize;
-        let Some(group) = loaded.groups.get(idx) else {
-            return;
-        };
-        let per_row = group.frames.len().clamp(1, 8);
-        let img = display::contact_sheet(&group.frames, per_row, 12, 1, 4);
-        let bytes = glib::Bytes::from(&img.rgb);
-        let stride = (img.width as usize) * 3;
-        let texture = gdk::MemoryTexture::new(
-            i32::try_from(img.width).unwrap_or(1),
-            i32::try_from(img.height).unwrap_or(1),
-            gdk::MemoryFormat::R8g8b8,
-            &bytes,
-            stride,
-        );
-        self.preview_picture.set_paintable(Some(&texture));
-    }
 }
 
 /// Builds the main application window and connects all actions.
@@ -110,8 +86,8 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Ctrl87 Flasher")
-        .default_width(760)
-        .default_height(640)
+        .default_width(820)
+        .default_height(700)
         .build();
 
     let stack = adw::ViewStack::new();
@@ -133,6 +109,22 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         .revealed(false)
         .build();
 
+    let guided_setup_btn = gtk4::Button::builder()
+        .label("Start Guided Setup…")
+        .css_classes(["suggested-action"])
+        .valign(gtk4::Align::Center)
+        .build();
+    let guided_setup_row = adw::ActionRow::builder()
+        .title("Guided First-Time Setup")
+        .subtitle(
+            "Step-by-step migration: save untouched Stock Backup, extract into a local Asset Library, \
+             and flash Ctrl87 RMK firmware with your Bank B Asset Partition",
+        )
+        .build();
+    guided_setup_row.add_suffix(&guided_setup_btn);
+    let setup_group = adw::PreferencesGroup::builder().title("First-Time Setup").build();
+    setup_group.add(&guided_setup_row);
+
     let status_row = adw::ActionRow::builder().title("Connected Device").subtitle("Checking…").build();
     let enter_loader_btn = gtk4::Button::builder().label("Enter Loader").valign(gtk4::Align::Center).build();
     let leave_loader_btn = gtk4::Button::builder().label("Leave Loader").valign(gtk4::Align::Center).build();
@@ -149,23 +141,20 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     conn_group.add(&status_row);
     conn_group.add(&loader_row);
 
-    let backup_btn = gtk4::Button::builder()
-        .label("Save Backup…")
-        .css_classes(["suggested-action"])
-        .valign(gtk4::Align::Center)
-        .build();
+    let backup_btn = gtk4::Button::builder().label("Save Backup…").valign(gtk4::Align::Center).build();
     let backup_row = adw::ActionRow::builder()
-        .title("Full 1 MiB Flash Backup")
+        .title("Full 1 MiB Stock Backup")
         .subtitle("Reads the entire flash twice, compares both reads, and writes a .sha256 sidecar")
         .build();
     backup_row.add_suffix(&backup_btn);
     let backup_group = adw::PreferencesGroup::builder()
         .title("Backup")
-        .description("Flash dumps contain your BLE pairing keys and vendor firmware. Keep them private.")
+        .description("Stock Backups contain your BLE pairing keys and original vendor firmware. Keep them private.")
         .build();
     backup_group.add(&backup_row);
 
     let keyboard_page = adw::PreferencesPage::new();
+    keyboard_page.add(&setup_group);
     keyboard_page.add(&conn_group);
     keyboard_page.add(&backup_group);
 
@@ -196,7 +185,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     let flash_local_btn = gtk4::Button::builder().label("Choose ABIN File…").valign(gtk4::Align::Center).build();
     let flash_local_row = adw::ActionRow::builder()
         .title("Flash Local ABIN Image")
-        .subtitle("Writes into bank A while keeping RMK keymap storage and bank B intact")
+        .subtitle("Writes into bank A while keeping RMK keymap storage and the Bank B Asset Partition intact")
         .build();
     flash_local_row.add_suffix(&flash_local_btn);
 
@@ -211,13 +200,16 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     let install_vendor_btn = gtk4::Button::builder().label("Choose 0113.bin…").valign(gtk4::Align::Center).build();
     let install_vendor_row = adw::ActionRow::builder()
         .title("Install Vendor Firmware in Bank B")
-        .subtitle("Ctrl87 firmware reads its display images and lighting tables from vendor 1.13 in bank B")
+        .subtitle(
+            "Warning: overwrites any Bank B Asset Partition (0x78000–0xED000). Modern Ctrl87 firmware reads \
+             Lighting Tables, Key Labels, and Display Slots from the Asset Partition, not vendor 1.13.",
+        )
         .build();
     install_vendor_row.add_suffix(&install_vendor_btn);
 
     let restore_btn = gtk4::Button::builder().label("Choose Backup…").valign(gtk4::Align::Center).build();
     let restore_row = adw::ActionRow::builder()
-        .title("Restore 1 MiB Flash Backup")
+        .title("Restore 1 MiB Stock Backup")
         .subtitle("Restores everything except the boot area (0x0–0x2000), which is never written")
         .build();
     restore_row.add_suffix(&restore_btn);
@@ -230,44 +222,6 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     flash_page.add(&bank_a_group);
     flash_page.add(&other_writes_group);
     stack.add_titled_with_icon(&flash_page, Some("flash"), "Flash", "system-software-install-symbolic");
-
-    // --- Assets page ---
-    let open_assets_btn = gtk4::Button::builder()
-        .label("Open File…")
-        .css_classes(["suggested-action"])
-        .valign(gtk4::Align::Center)
-        .build();
-    let export_assets_btn =
-        gtk4::Button::builder().label("Export All…").sensitive(false).valign(gtk4::Align::Center).build();
-    let assets_btns = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    assets_btns.append(&open_assets_btn);
-    assets_btns.append(&export_assets_btn);
-
-    let assets_source_row = adw::ActionRow::builder()
-        .title("Source File")
-        .subtitle("Open a 1 MiB flash dump or vendor 0113.bin to preview and export display and lighting assets")
-        .build();
-    assets_source_row.add_suffix(&assets_btns);
-
-    let assets_lighting_row = adw::ActionRow::builder().title("Lighting Tables").subtitle("Not loaded").build();
-    let group_model = gtk4::StringList::new(&["No file loaded"]);
-    let group_combo = adw::ComboRow::builder().title("Display Group Preview").model(&group_model).build();
-
-    let assets_group = adw::PreferencesGroup::builder().title("Vendor fw 1.13 Assets").build();
-    assets_group.add(&assets_source_row);
-    assets_group.add(&assets_lighting_row);
-    assets_group.add(&group_combo);
-
-    let preview_picture =
-        gtk4::Picture::builder().can_shrink(true).content_fit(gtk4::ContentFit::Contain).height_request(240).build();
-    let preview_frame = gtk4::Frame::builder().child(&preview_picture).margin_top(6).build();
-    let preview_group = adw::PreferencesGroup::builder().title("Contact Sheet Preview").build();
-    preview_group.add(&preview_frame);
-
-    let assets_page = adw::PreferencesPage::new();
-    assets_page.add(&assets_group);
-    assets_page.add(&preview_group);
-    stack.add_titled_with_icon(&assets_page, Some("assets"), "Assets", "image-x-generic-symbolic");
 
     // --- Bottom progress bar ---
     let progress_label = gtk4::Label::builder().halign(gtk4::Align::Start).hexpand(true).build();
@@ -300,6 +254,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
 
     let state = Rc::new(UiState {
         window: window.clone(),
+        stack: stack.clone(),
         toast_overlay,
         tx,
         busy: Cell::new(false),
@@ -314,14 +269,26 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         release_model,
         release_combo,
         flash_release_btn: flash_release_btn.clone(),
-        loaded_assets: RefCell::new(None),
-        assets_source_row,
-        assets_lighting_row,
-        group_model,
-        group_combo: group_combo.clone(),
-        preview_picture,
-        export_assets_btn: export_assets_btn.clone(),
+        asset_manager: RefCell::new(None),
+        active_wizard: RefCell::new(None),
     });
+
+    // --- Standalone Asset Manager page ---
+    let st_busy = Rc::clone(&state);
+    let st_err = Rc::clone(&state);
+    let st_toast = Rc::clone(&state);
+    let st_flash = Rc::clone(&state);
+    let asset_mgr = AssetManager::new(
+        window.clone(),
+        AssetManagerCallbacks {
+            is_busy: Rc::new(move || st_busy.busy.get()),
+            show_error: Rc::new(move |e| st_err.show_error(e)),
+            toast: Rc::new(move |m| st_toast.toast(m)),
+            flash_bank_b: Rc::new(move |pack| pick_backup_and_write(&st_flash, WriteTarget::AssetPartition(pack))),
+        },
+    );
+    stack.add_titled_with_icon(&asset_mgr.root, Some("assets"), "Asset Manager", "image-x-generic-symbolic");
+    *state.asset_manager.borrow_mut() = Some(asset_mgr);
 
     // --- Wire signals ---
     connect_signals(
@@ -329,6 +296,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         &refresh_btn,
         &about_btn,
         &udev_banner,
+        &guided_setup_btn,
         &enter_loader_btn,
         &leave_loader_btn,
         &backup_btn,
@@ -337,9 +305,6 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         &flash_local_btn,
         &install_vendor_btn,
         &restore_btn,
-        &open_assets_btn,
-        &export_assets_btn,
-        &group_combo,
         &cancel_btn,
     );
 
@@ -364,6 +329,7 @@ fn connect_signals(
     refresh_btn: &gtk4::Button,
     about_btn: &gtk4::Button,
     udev_banner: &adw::Banner,
+    guided_setup_btn: &gtk4::Button,
     enter_loader_btn: &gtk4::Button,
     leave_loader_btn: &gtk4::Button,
     backup_btn: &gtk4::Button,
@@ -372,9 +338,6 @@ fn connect_signals(
     flash_local_btn: &gtk4::Button,
     install_vendor_btn: &gtk4::Button,
     restore_btn: &gtk4::Button,
-    open_assets_btn: &gtk4::Button,
-    export_assets_btn: &gtk4::Button,
-    group_combo: &adw::ComboRow,
     cancel_btn: &gtk4::Button,
 ) {
     let st = Rc::clone(state);
@@ -390,7 +353,7 @@ fn connect_signals(
             .application_icon(crate::APP_ID)
             .version(env!("CARGO_PKG_VERSION"))
             .website("https://github.com/jacerle/ctrl87-flasher")
-            .comments("Back up, extract assets from, and flash the Focus Lab CTRL87 keyboard.")
+            .comments("Back up, manage Asset Libraries for, and flash the Focus Lab CTRL87 keyboard.")
             .license_type(gtk4::License::MitX11)
             .build();
         about.present(Some(&st.window));
@@ -400,6 +363,31 @@ fn connect_signals(
     udev_banner.connect_button_clicked(move |_| {
         st.window.clipboard().set_text(&udev::install_command());
         st.toast("Copied udev install command to clipboard");
+    });
+
+    let st = Rc::clone(state);
+    guided_setup_btn.connect_clicked(move |_| {
+        if st.busy.get() || st.active_wizard.borrow().is_some() {
+            return;
+        }
+        let initial_releases = st.releases.borrow().clone();
+        let st_open = Rc::clone(&st);
+        let wiz = SetupWizard::new(
+            &st.window,
+            st.tx.clone(),
+            initial_releases,
+            Rc::new(move |dir| {
+                st_open.stack.set_visible_child_name("assets");
+                if let Some(mgr) = st_open.asset_manager.borrow().as_ref() {
+                    mgr.load_library(dir);
+                }
+            }),
+        );
+        let st_close = Rc::clone(&st);
+        wiz.connect_closed(move || {
+            *st_close.active_wizard.borrow_mut() = None;
+        });
+        *st.active_wizard.borrow_mut() = Some(wiz);
     });
 
     let st = Rc::clone(state);
@@ -434,7 +422,7 @@ fn connect_signals(
             return;
         }
         let dialog =
-            gtk4::FileDialog::builder().title("Save 1 MiB Flash Backup").initial_name(default_backup_name()).build();
+            gtk4::FileDialog::builder().title("Save 1 MiB Stock Backup").initial_name(default_backup_name()).build();
         let st2 = Rc::clone(&st);
         dialog.save(Some(&st.window), gio::Cancellable::NONE, move |res| {
             if let Ok(file) = res
@@ -511,7 +499,7 @@ fn connect_signals(
         if st.busy.get() {
             return;
         }
-        let dialog = gtk4::FileDialog::builder().title("Choose 1 MiB Flash Backup to Restore").build();
+        let dialog = gtk4::FileDialog::builder().title("Choose 1 MiB Stock Backup to Restore").build();
         let st2 = Rc::clone(&st);
         dialog.open(Some(&st.window), gio::Cancellable::NONE, move |res| {
             if let Ok(file) = res
@@ -528,48 +516,6 @@ fn connect_signals(
                 }
             }
         });
-    });
-
-    let st = Rc::clone(state);
-    open_assets_btn.connect_clicked(move |_| {
-        if st.busy.get() {
-            return;
-        }
-        let dialog = gtk4::FileDialog::builder().title("Open Flash Dump or Vendor 0113.bin").build();
-        let st2 = Rc::clone(&st);
-        dialog.open(Some(&st.window), gio::Cancellable::NONE, move |res| {
-            if let Ok(file) = res
-                && let Some(path) = file.path()
-            {
-                st2.set_busy(true, Some("Loading assets…"), None);
-                worker::spawn_load_assets(st2.tx.clone(), path);
-            }
-        });
-    });
-
-    let st = Rc::clone(state);
-    export_assets_btn.connect_clicked(move |_| {
-        if st.busy.get() {
-            return;
-        }
-        let Some(bytes) = st.loaded_assets.borrow().as_ref().map(|a| a.source_bytes.clone()) else {
-            return;
-        };
-        let dialog = gtk4::FileDialog::builder().title("Choose Export Folder").build();
-        let st2 = Rc::clone(&st);
-        dialog.select_folder(Some(&st.window), gio::Cancellable::NONE, move |res| {
-            if let Ok(file) = res
-                && let Some(dir) = file.path()
-            {
-                st2.set_busy(true, Some("Exporting display & lighting assets…"), None);
-                worker::spawn_export_assets(st2.tx.clone(), bytes.clone(), dir);
-            }
-        });
-    });
-
-    let st = Rc::clone(state);
-    group_combo.connect_selected_notify(move |_| {
-        st.update_asset_preview();
     });
 }
 
@@ -590,25 +536,36 @@ fn pick_backup_and_write(state: &Rc<UiState>, target: WriteTarget) {
     });
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
     match ev {
         UiEvent::Detected(Ok(dev)) => {
             state.udev_banner.set_revealed(false);
-            state.status_row.set_subtitle(&dev.to_string());
+            state.status_row.set_subtitle(&glib::markup_escape_text(&dev.to_string()));
         }
         UiEvent::Detected(Err(e)) => {
             if matches!(e, Error::UsbPermission(_)) {
                 state.udev_banner.set_revealed(true);
             }
-            state.status_row.set_subtitle(&format!("Error: {e}"));
+            state.status_row.set_subtitle(&glib::markup_escape_text(&format!("Error: {e}")));
         }
         UiEvent::Status(msg) => {
-            state.progress_label.set_label(&msg);
-            state.progress_bar.pulse();
+            if let Some(wiz) = state.active_wizard.borrow().as_ref() {
+                wiz.on_status(&msg);
+            }
+            if state.busy.get() {
+                state.progress_label.set_label(&msg);
+                state.progress_bar.pulse();
+            }
         }
         UiEvent::Progress(msg, frac) => {
-            state.progress_label.set_label(&msg);
-            state.progress_bar.set_fraction(frac.clamp(0.0, 1.0));
+            if let Some(wiz) = state.active_wizard.borrow().as_ref() {
+                wiz.on_progress(&msg, frac);
+            }
+            if state.busy.get() {
+                state.progress_label.set_label(&msg);
+                state.progress_bar.set_fraction(frac.clamp(0.0, 1.0));
+            }
         }
         UiEvent::ConfirmWrite { summary, reply } => {
             let dialog = adw::AlertDialog::builder()
@@ -618,7 +575,7 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
                 .close_response("cancel")
                 .build();
             dialog.add_response("cancel", "Cancel");
-            dialog.add_response("write", "Erase & Program");
+            dialog.add_response("write", "Erase and Program");
             dialog.set_response_appearance("write", adw::ResponseAppearance::Destructive);
             let reply_cell = RefCell::new(Some(reply));
             dialog.connect_response(None, move |_, resp| {
@@ -632,12 +589,14 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
             state.set_busy(false, None, None);
             state.toast(&msg);
         }
-        UiEvent::Finished(Err(e)) | UiEvent::ReleasesLoaded(Err(e)) | UiEvent::AssetsLoaded(Err(e)) => {
+        UiEvent::Finished(Err(e)) => {
             state.set_busy(false, None, None);
             state.show_error(&e);
         }
         UiEvent::ReleasesLoaded(Ok(rels)) => {
-            state.set_busy(false, None, None);
+            if state.busy.get() {
+                state.set_busy(false, None, None);
+            }
             let labels: Vec<String> = if rels.is_empty() {
                 vec!["No firmware releases found".into()]
             } else {
@@ -651,22 +610,43 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
             let items: Vec<&str> = labels.iter().map(String::as_str).collect();
             state.release_model.splice(0, state.release_model.n_items(), &items);
             state.flash_release_btn.set_sensitive(!rels.is_empty());
+            if let Some(wiz) = state.active_wizard.borrow().as_ref() {
+                wiz.set_releases(rels.clone());
+            }
             *state.releases.borrow_mut() = rels;
             state.toast("Updated GitHub releases list");
         }
-        UiEvent::AssetsLoaded(Ok(loaded)) => {
-            state.set_busy(false, None, None);
-            let labels: Vec<String> =
-                loaded.groups.iter().map(|g| format!("{} ({}, {} frames)", g.name, g.format, g.frames.len())).collect();
-            let items: Vec<&str> = labels.iter().map(String::as_str).collect();
-            state.assets_source_row.set_subtitle(&loaded.source_path.display().to_string());
-            state.assets_lighting_row.set_subtitle(&loaded.lighting_summary);
-            state.group_model.splice(0, state.group_model.n_items(), &items);
-            state.export_assets_btn.set_sensitive(true);
-            *state.loaded_assets.borrow_mut() = Some(loaded);
-            state.group_combo.set_selected(0);
-            state.update_asset_preview();
-            state.toast("Loaded fw 1.13 display and lighting assets");
+        UiEvent::ReleasesLoaded(Err(e)) => {
+            if let Some(wiz) = state.active_wizard.borrow().as_ref() {
+                wiz.on_releases_error(&e);
+            }
+            if state.busy.get() {
+                state.set_busy(false, None, None);
+                state.show_error(&e);
+            }
+        }
+        UiEvent::GuidedBackupDone(res) => {
+            if let Err(Error::UsbPermission(_)) = &res {
+                state.udev_banner.set_revealed(true);
+            }
+            if let Some(wiz) = state.active_wizard.borrow().as_ref() {
+                wiz.on_backup_done(res);
+            }
+        }
+        UiEvent::GuidedFileExtractDone(res) => {
+            if let Some(wiz) = state.active_wizard.borrow().as_ref() {
+                wiz.on_file_extract_done(res);
+            }
+        }
+        UiEvent::GuidedCustomInitDone(res) => {
+            if let Some(wiz) = state.active_wizard.borrow().as_ref() {
+                wiz.on_custom_init_done(res);
+            }
+        }
+        UiEvent::GuidedFlashDone(res) => {
+            if let Some(wiz) = state.active_wizard.borrow().as_ref() {
+                wiz.on_flash_done(res);
+            }
         }
     }
 }

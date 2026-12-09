@@ -1,45 +1,56 @@
 //! Background worker threads bridging blocking `ctrl87-core` operations to the GTK main loop.
 
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender, SyncSender};
 
 use ctrl87_core::api::{CancelToken, KeyboardProfile, Phase, Progress};
-use ctrl87_core::assets::{Fw113Source, display, lighting};
+use ctrl87_core::asset_library::{self, AssetLibrary, BackupAndExtractReport, ExtractResult, StockBackupInfo};
+use ctrl87_core::assets::extractor::ExtractorRegistry;
 use ctrl87_core::device::{self, DeviceState};
-use ctrl87_core::flashmap::{
-    BANK_A, BANK_A_STORAGE, BANK_B, CUSTOM_PICTURE, FLASH_SIZE, GIF_FRAMES, KV_STORE, SETTINGS,
-};
+use ctrl87_core::flashmap::FLASH_SIZE;
 use ctrl87_core::profile::Ctrl87;
 use ctrl87_core::releases::{DEFAULT_REPO, GitHubReleases, Release, ReleaseSource};
 use ctrl87_core::stage::{self, Cache, Container, NationalChipDownload, StageSource};
-use ctrl87_core::write::{self, WritePlan};
+use ctrl87_core::write;
 use ctrl87_core::{Error, Result, ops};
+
+use crate::logic;
 
 /// What a write operation will program.
 #[derive(Debug, Clone)]
 pub enum WriteTarget {
     /// Flash a Ctrl87 ABIN image into bank A.
     BankA(Vec<u8>),
-    /// Flash a GitHub release (downloaded & verified before entering the loader) into bank A.
+    /// Flash a GitHub release (downloaded and verified before entering the loader) into bank A.
     BankARelease(Box<Release>),
-    /// Install vendor firmware (`0113.bin`) into bank B.
+    /// Flash a packed `C87A` **Asset Partition** into bank B (`0x78000`–`0xED000`) only.
+    AssetPartition(Vec<u8>),
+    /// Flash a local Ctrl87 ABIN image into bank A and a packed **Asset Partition** into bank B together.
+    BankAAndAssets {
+        /// Ctrl87 ABIN firmware bytes for Bank A.
+        image: Vec<u8>,
+        /// Validated `C87A` Asset Partition bytes for Bank B.
+        pack: Vec<u8>,
+    },
+    /// Flash a GitHub release into bank A and a packed **Asset Partition** into bank B together.
+    BankAReleaseAndAssets {
+        /// Selected GitHub release for Bank A.
+        release: Box<Release>,
+        /// Validated `C87A` Asset Partition bytes for Bank B.
+        pack: Vec<u8>,
+    },
+    /// Install vendor firmware (`0113.bin`) into bank B (overwrites any Bank B Asset Partition).
     VendorBankB(Vec<u8>),
     /// Restore a 1 MiB backup (excluding the boot area `0x0..0x2000`).
     Restore(Vec<u8>),
 }
 
-/// Summary of an opened fw 1.13 source for the Assets page.
-#[derive(Debug, Clone)]
-pub struct LoadedAssets {
-    /// Path that was opened.
-    pub source_path: PathBuf,
-    /// Raw file bytes (kept in memory for fast export).
-    pub source_bytes: Vec<u8>,
-    /// Extracted display picture groups.
-    pub groups: Vec<display::Group>,
-    /// Short human-readable summary of lighting data.
-    pub lighting_summary: String,
+/// How the pre-write backup is handled during a write operation.
+enum BackupMode {
+    /// Save the current 1 MiB flash dump to a new file + `.sha256` sidecar before planning.
+    SaveNew(PathBuf),
+    /// Reuse the untouched **Stock Backup** already saved earlier in the guided setup wizard.
+    AlreadySaved(StockBackupInfo),
 }
 
 /// Events sent from worker threads to the GTK UI thread.
@@ -50,9 +61,9 @@ pub enum UiEvent {
     Status(String),
     /// Progress update (`phase_label`, `fraction 0.0..=1.0`).
     Progress(String, f64),
-    /// A write operation saved its pre-write backup and needs explicit user confirmation.
+    /// A write operation computed its sector plan and needs explicit user confirmation.
     ConfirmWrite {
-        /// Human-readable description of the backup and write plan.
+        /// Human-readable description of the backup, budget, and write plan.
         summary: String,
         /// Send `true` to erase and program, or `false` to cancel cleanly.
         reply: SyncSender<bool>,
@@ -61,8 +72,14 @@ pub enum UiEvent {
     Finished(Result<String>),
     /// GitHub releases list loaded.
     ReleasesLoaded(Result<Vec<Release>>),
-    /// Display & lighting assets loaded from a dump or `0113.bin`.
-    AssetsLoaded(Result<LoadedAssets>),
+    /// Guided setup Step 1 (Stock Backup + automatic extraction) finished.
+    GuidedBackupDone(Result<(BackupAndExtractReport, PathBuf)>),
+    /// Guided setup Step 2a (extract from user-chosen 1.13 firmware file) finished.
+    GuidedFileExtractDone(Result<ExtractResult>),
+    /// Guided setup Step 2b (custom-only library initialization) finished.
+    GuidedCustomInitDone(Result<AssetLibrary>),
+    /// Guided setup Step 3 (combined Bank A + Bank B flash) finished.
+    GuidedFlashDone(Result<String>),
 }
 
 /// Forwards `ctrl87-core` [`Progress`] callbacks as [`UiEvent::Progress`] messages.
@@ -176,26 +193,107 @@ pub fn spawn_dump(tx: Sender<UiEvent>, output: PathBuf, cancel: CancelToken) {
     });
 }
 
-/// Executes the full safe write flow:
-/// 1. Download/validate image (if from GitHub) before touching the keyboard.
-/// 2. Enter loader, dump & verify full 1 MiB backup, save backup + `.sha256`.
-/// 3. Compute `WritePlan`; if empty, leave loader cleanly.
-/// 4. Ask the UI thread to confirm the plan; if confirmed, run `write::execute` + verify + leave loader.
+/// Guided setup Step 1: takes a verified double-read **Stock Backup** (refusing to overwrite an existing file),
+/// writes its `.sha256` sidecar, attempts automatic extraction into `library_dir`, and ALWAYS closes the loader session.
+pub fn spawn_guided_backup_and_extract(
+    tx: Sender<UiEvent>,
+    backup_path: PathBuf,
+    library_dir: PathBuf,
+    cancel: CancelToken,
+) {
+    std::thread::spawn(move || {
+        let res = (|| -> Result<(BackupAndExtractReport, PathBuf)> {
+            let stage = load_stage(&tx)?;
+            let keyboard = Ctrl87::new(stage);
+            let _ = tx.send(UiEvent::Status("Connecting to keyboard…".into()));
+            let found = keyboard.detect()?;
+            keyboard.enter_loader(&found)?;
+            let mut session = keyboard.open_session()?;
+            let mut progress = ChannelProgress::new(tx.clone());
+            let registry = ExtractorRegistry::builtin();
+
+            let report_res = asset_library::backup_and_extract_from_device(
+                &mut session,
+                &backup_path,
+                &library_dir,
+                &registry,
+                &mut progress,
+                &cancel,
+            );
+            // `backup_and_extract_from_device` does NOT close the loader session — always leave cleanly.
+            let close_res = keyboard.close_session(session);
+            let report = report_res?;
+            close_res?;
+
+            write_sha256_sidecar(&report.backup.path, &report.backup.sha256)?;
+            Ok((report, library_dir))
+        })();
+        let _ = tx.send(UiEvent::GuidedBackupDone(res));
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let _ = tx.send(UiEvent::Detected(device::detect()));
+    });
+}
+
+/// Guided setup Step 2a: extracts stock assets from a user-selected 1.13 firmware file or Stock Backup.
+pub fn spawn_guided_extract_file(tx: Sender<UiEvent>, library_dir: PathBuf, source_path: PathBuf) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::Status("Extracting stock assets from firmware file…".into()));
+        let registry = ExtractorRegistry::builtin();
+        let res = AssetLibrary::extract_from_file(&library_dir, &source_path, &registry);
+        let _ = tx.send(UiEvent::GuidedFileExtractDone(res));
+    });
+}
+
+/// Guided setup Step 2b: initializes a custom-only **Asset Library**.
+pub fn spawn_guided_init_custom(tx: Sender<UiEvent>, library_dir: PathBuf) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::Status("Initializing custom-only Asset Library…".into()));
+        let res = AssetLibrary::init_custom_only(&library_dir);
+        let _ = tx.send(UiEvent::GuidedCustomInitDone(res));
+    });
+}
+
+/// Executes the full safe write flow with a new mandatory pre-write backup.
 pub fn spawn_write(tx: Sender<UiEvent>, target: WriteTarget, backup_path: PathBuf, cancel: CancelToken) {
     std::thread::spawn(move || {
-        let res = run_write(&tx, target, &backup_path, &cancel);
+        let res = run_write(&tx, target, &BackupMode::SaveNew(backup_path), &cancel);
         let _ = tx.send(UiEvent::Finished(res));
         std::thread::sleep(std::time::Duration::from_millis(800));
         let _ = tx.send(UiEvent::Detected(device::detect()));
     });
 }
 
-fn run_write(tx: &Sender<UiEvent>, target: WriteTarget, backup_path: &Path, cancel: &CancelToken) -> Result<String> {
+/// Executes the guided setup Step 3 combined Bank A + Bank B write, preserving the untouched Stock Backup from Step 1.
+pub fn spawn_guided_flash(
+    tx: Sender<UiEvent>,
+    target: WriteTarget,
+    existing_backup: StockBackupInfo,
+    cancel: CancelToken,
+) {
+    std::thread::spawn(move || {
+        let res = run_write(&tx, target, &BackupMode::AlreadySaved(existing_backup), &cancel);
+        let _ = tx.send(UiEvent::GuidedFlashDone(res));
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let _ = tx.send(UiEvent::Detected(device::detect()));
+    });
+}
+
+fn run_write(
+    tx: &Sender<UiEvent>,
+    target: WriteTarget,
+    backup_mode: &BackupMode,
+    cancel: &CancelToken,
+) -> Result<String> {
     let resolved = match target {
         WriteTarget::BankARelease(rel) => {
             let _ = tx.send(UiEvent::Status(format!("Downloading {} ({})…", rel.tag, rel.asset.name)));
             let bytes = github_source().download(&rel)?;
             WriteTarget::BankA(bytes)
+        }
+        WriteTarget::BankAReleaseAndAssets { release, pack } => {
+            let _ = tx.send(UiEvent::Status(format!("Downloading {} ({})…", release.tag, release.asset.name)));
+            let bytes = github_source().download(&release)?;
+            WriteTarget::BankAAndAssets { image: bytes, pack }
         }
         other => other,
     };
@@ -215,19 +313,25 @@ fn run_write(tx: &Sender<UiEvent>, target: WriteTarget, backup_path: &Path, canc
             return Err(e);
         }
     };
-    let backup_sha = match save_dump_with_sidecar(backup_path, &current) {
-        Ok(sha) => sha,
-        Err(e) => {
-            let _ = keyboard.close_session(session);
-            return Err(e);
-        }
+
+    let (backup_path, backup_sha) = match backup_mode {
+        BackupMode::SaveNew(path) => match save_dump_with_sidecar(path, &current) {
+            Ok(sha) => (path.clone(), sha),
+            Err(e) => {
+                let _ = keyboard.close_session(session);
+                return Err(e);
+            }
+        },
+        BackupMode::AlreadySaved(info) => (info.path.clone(), info.sha256.clone()),
     };
 
     let plan_res = match &resolved {
         WriteTarget::BankA(img) => write::plan_bank_a(&current, img),
+        WriteTarget::AssetPartition(pack) => write::plan_asset_partition(&current, pack),
+        WriteTarget::BankAAndAssets { image, pack } => write::plan_bank_a_and_assets(&current, image, pack),
         WriteTarget::VendorBankB(img) => write::plan_vendor_bank_b(&current, img),
         WriteTarget::Restore(bak) => write::plan_restore(&current, bak),
-        WriteTarget::BankARelease(_) => unreachable!(),
+        WriteTarget::BankARelease(_) | WriteTarget::BankAReleaseAndAssets { .. } => unreachable!(),
     };
     let plan = match plan_res {
         Ok(plan) => plan,
@@ -242,7 +346,12 @@ fn run_write(tx: &Sender<UiEvent>, target: WriteTarget, backup_path: &Path, canc
     }
 
     let boot_differs = matches!(&resolved, WriteTarget::Restore(b) if write::boot_area_differs(&current, b));
-    let summary = format_plan(backup_path, &backup_sha, &plan, boot_differs);
+    let asset_pack_bytes = match &resolved {
+        WriteTarget::AssetPartition(pack) | WriteTarget::BankAAndAssets { pack, .. } => Some(pack.len()),
+        _ => None,
+    };
+    let vendor_warning = matches!(&resolved, WriteTarget::VendorBankB(_));
+    let summary = logic::format_plan(&backup_path, &backup_sha, &plan, boot_differs, asset_pack_bytes, vendor_warning);
 
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     let _ = tx.send(UiEvent::ConfirmWrite { summary, reply: reply_tx });
@@ -270,44 +379,6 @@ pub fn spawn_list_releases(tx: Sender<UiEvent>) {
     });
 }
 
-/// Opens and decodes a flash dump or `0113.bin` for the Assets tab.
-pub fn spawn_load_assets(tx: Sender<UiEvent>, path: PathBuf) {
-    std::thread::spawn(move || {
-        let res = (|| -> Result<LoadedAssets> {
-            let bytes = std::fs::read(&path)
-                .map_err(|source| Error::Io { context: format!("reading {}", path.display()), source })?;
-            let fw = Fw113Source::parse(&bytes)?;
-            let groups = display::extract_groups(&fw)?;
-            let light = lighting::extract_lighting(&fw)?;
-            let lighting_summary = format!(
-                "Hue wheel ({}), breath curve ({}), {} colours, saved settings: {}, custom profiles: {}",
-                light.hue_wheel.len(),
-                light.breath_curve.len(),
-                light.colour_table.len(),
-                if light.saved_settings.is_some() { "yes" } else { "no" },
-                light.custom_profiles.as_ref().map_or(0, Vec::len),
-            );
-            Ok(LoadedAssets { source_path: path, source_bytes: bytes, groups, lighting_summary })
-        })();
-        let _ = tx.send(UiEvent::AssetsLoaded(res));
-    });
-}
-
-/// Exports all display PNGs/APNGs/GIFs and `lighting.json` into `out_dir`.
-pub fn spawn_export_assets(tx: Sender<UiEvent>, source_bytes: Vec<u8>, out_dir: PathBuf) {
-    std::thread::spawn(move || {
-        let res = (|| -> Result<String> {
-            let _ = tx.send(UiEvent::Status(format!("Exporting assets to {}…", out_dir.display())));
-            let fw = Fw113Source::parse(&source_bytes)?;
-            let report =
-                display::write_display_assets(&fw, &out_dir.join("display"), display::RenderOptions::default())?;
-            lighting::write_lighting_json(&fw, &out_dir.join("lighting.json"))?;
-            Ok(format!("Exported {} display files and lighting.json to {}", report.files_written, out_dir.display()))
-        })();
-        let _ = tx.send(UiEvent::Finished(res));
-    });
-}
-
 /// Saves a 1 MiB flash dump and its `.sha256` sidecar file, returning the hex SHA-256.
 pub fn save_dump_with_sidecar(output: &Path, data: &[u8]) -> Result<String> {
     if data.len() != FLASH_SIZE as usize {
@@ -316,45 +387,13 @@ pub fn save_dump_with_sidecar(output: &Path, data: &[u8]) -> Result<String> {
     let sha = stage::sha256_hex(data);
     std::fs::write(output, data)
         .map_err(|source| Error::Io { context: format!("writing {}", output.display()), source })?;
-    let name = output.file_name().map_or_else(|| output.display().to_string(), |n| n.to_string_lossy().into_owned());
-    let sidecar = PathBuf::from(format!("{}.sha256", output.display()));
-    std::fs::write(&sidecar, format!("{sha}  {name}\n"))
-        .map_err(|source| Error::Io { context: format!("writing {}", sidecar.display()), source })?;
+    write_sha256_sidecar(output, &sha)?;
     Ok(sha)
 }
 
-fn format_plan(backup_path: &Path, backup_sha: &str, plan: &WritePlan, boot_area_differs: bool) -> String {
-    let mut s = String::new();
-    let _ = writeln!(s, "Backup saved: {} (SHA-256 {}…)", backup_path.display(), &backup_sha[..12]);
-    let _ = writeln!(s, "\nWill erase and program {:#x} bytes ({} run(s)):", plan.bytes(), plan.runs.len());
-    for run in &plan.runs {
-        let _ = writeln!(s, "  {:#08x}..{:#08x}  {}", run.start, run.end, region_name(run.start));
-    }
-    if let Some(bank) = plan.boot.boots {
-        let _ = writeln!(s, "\nAfterwards the keyboard will boot bank {bank:?}.");
-    }
-    if boot_area_differs {
-        let _ = writeln!(s, "Note: the backup's boot area (0x0–0x2000) differs and will not be written.");
-    }
-    let _ = write!(
-        s,
-        "\nBefore writing: ensure the USB cable is seated firmly directly in the computer, the battery is charged, \
-         and do not touch the keyboard until it restarts."
-    );
-    s
-}
-
-fn region_name(offset: u32) -> &'static str {
-    [
-        (BANK_A_STORAGE, "bank A, Ctrl87 firmware storage"),
-        (BANK_A, "bank A"),
-        (BANK_B, "bank B"),
-        (KV_STORE, "vendor key-value store (BLE pairing)"),
-        (SETTINGS, "vendor settings"),
-        (CUSTOM_PICTURE, "custom display picture"),
-        (GIF_FRAMES, "display GIF frames"),
-    ]
-    .into_iter()
-    .find(|(range, _)| range.contains(&offset))
-    .map_or("", |(_, name)| name)
+fn write_sha256_sidecar(output: &Path, sha: &str) -> Result<()> {
+    let name = output.file_name().map_or_else(|| output.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let sidecar = PathBuf::from(format!("{}.sha256", output.display()));
+    std::fs::write(&sidecar, format!("{sha}  {name}\n"))
+        .map_err(|source| Error::Io { context: format!("writing {}", sidecar.display()), source })
 }

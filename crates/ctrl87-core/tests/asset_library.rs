@@ -509,3 +509,87 @@ fn backup_and_extract_from_device_refuses_to_overwrite_existing_backup() {
     assert_eq!(std::fs::read(&backup_path).expect("read original backup"), original);
     assert!(!library_dir.exists(), "library directory must not be created when backup fails");
 }
+
+#[test]
+fn init_custom_only_and_from_extracted_refuse_to_overwrite_existing_library() {
+    let tmp = TempDir::new("no-overwrite-lib");
+    let lib_dir = tmp.path().join("asset-library");
+    let registry = ExtractorRegistry::builtin();
+    let update = synthetic_fw113_update();
+
+    let mut lib = AssetLibrary::init_custom_only(&lib_dir).expect("initial init_custom_only");
+    let frame = ctrl87_core::assets::encode::RasterImage { width: 16, height: 12, rgb: vec![0x42; 16 * 12 * 3] };
+    let png = ctrl87_core::assets::encode::encode_png(&[&frame], None).expect("encode png");
+    lib.import_media_bytes(&png, "My Logo", ctrl87_core::assets::media::MediaImportOptions::default())
+        .expect("import custom slot");
+
+    // init_custom_only must refuse to overwrite an existing manifest.json.
+    let err = AssetLibrary::init_custom_only(&lib_dir).expect_err("must refuse to overwrite existing library");
+    assert!(err.to_string().contains("already exists"), "unexpected error: {err}");
+
+    // from_extracted (via extract_from_bytes) must also refuse to overwrite an existing manifest.json.
+    let err = AssetLibrary::extract_from_bytes(&lib_dir, &update, &registry, None)
+        .expect_err("extract_from_bytes must refuse to overwrite existing library");
+    assert!(err.to_string().contains("already exists"), "unexpected error: {err}");
+
+    // Original custom slot must still be intact.
+    let reopened = AssetLibrary::open(&lib_dir).expect("reopen untouched library");
+    assert_eq!(reopened.manifest().slots.len(), 1);
+    assert_eq!(reopened.manifest().slots[0].id, "custom-my-logo");
+}
+
+#[test]
+fn populate_from_stock_bytes_preserves_slot_order_and_enabled_state() {
+    let tmp = TempDir::new("reextract-preserve");
+    let lib_dir = tmp.path().join("asset-library");
+    let registry = ExtractorRegistry::builtin();
+    let flash = synthetic_fw113_flash(true);
+
+    let ExtractResult::Extracted { mut library, .. } =
+        AssetLibrary::extract_from_bytes(&lib_dir, &flash, &registry, None).expect("initial extract")
+    else {
+        panic!("expected fw 1.13 extraction");
+    };
+
+    // Import a custom slot, disable two stock/legacy slots, and customize the order.
+    let frame = ctrl87_core::assets::encode::RasterImage { width: 16, height: 12, rgb: vec![0x99; 16 * 12 * 3] };
+    let png = ctrl87_core::assets::encode::encode_png(&[&frame], None).expect("encode png");
+    let custom = library
+        .import_media_bytes(&png, "Banner", ctrl87_core::assets::media::MediaImportOptions::default())
+        .expect("import custom");
+    library.set_slot_enabled("stock-dino", false).expect("disable stock-dino");
+    library.set_slot_enabled("legacy-custom-picture", false).expect("disable legacy-custom-picture");
+    library
+        .reorder_slots(&[
+            "stock-rain",
+            custom.id.as_str(),
+            "stock-dino",
+            "legacy-custom-picture",
+            "stock-eyes",
+            "legacy-custom-gif",
+        ])
+        .expect("reorder slots");
+
+    // Re-extract from the same Stock Backup; user's order and enabled flags must be preserved.
+    let status = library.populate_from_stock_bytes(&flash, &registry, None).expect("re-extract");
+    assert!(matches!(status, ExtractionStatus::Extracted { slot_count: 5, .. }));
+
+    let ids: Vec<&str> = library.manifest().slots.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["stock-rain", "custom-banner", "stock-dino", "legacy-custom-picture", "stock-eyes", "legacy-custom-gif"]
+    );
+    let enabled_flags: Vec<(&str, bool)> =
+        library.manifest().slots.iter().map(|s| (s.id.as_str(), s.enabled)).collect();
+    assert_eq!(
+        enabled_flags,
+        vec![
+            ("stock-rain", true),
+            ("custom-banner", true),
+            ("stock-dino", false),
+            ("legacy-custom-picture", false),
+            ("stock-eyes", true),
+            ("legacy-custom-gif", true),
+        ]
+    );
+}

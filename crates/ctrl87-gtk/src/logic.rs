@@ -4,17 +4,16 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ctrl87_core::asset_library::{
     AssetLibrary, BackupAndExtractReport, BudgetSummary, ExtractionStatus, LibrarySource, SlotEntry, StockBackupInfo,
 };
 use ctrl87_core::asset_partition::{DisplaySlot, FLAG_MONO_GRADIENT, MAX_DISPLAY_SLOTS, MAX_SIZE, SlotEncoding};
 use ctrl87_core::assets::display::{self, COLS, Frame, ROWS};
-use ctrl87_core::assets::extractor::SlotOrigin;
-use ctrl87_core::assets::media::{DownscaleFilter, MediaImportOptions, ScaleMode};
-use ctrl87_core::flashmap::{
-    ASSET_PARTITION, BANK_A, BANK_A_STORAGE, BANK_B, CUSTOM_PICTURE, GIF_FRAMES, KV_STORE, LOADER_EXIT_SECTOR, SETTINGS,
-};
+use ctrl87_core::assets::extractor::{ExtractorRegistry, SlotOrigin};
+use ctrl87_core::assets::media::{DEFAULT_ANIMATION_DELAY_MS, DownscaleFilter, MediaImportOptions, ScaleMode};
+use ctrl87_core::flashmap;
 use ctrl87_core::write::WritePlan;
 
 /// Minimum animation timer delay in milliseconds so 0 ms delays never spin the main loop.
@@ -233,8 +232,9 @@ impl PreviewAnimation {
         if !self.is_animated() {
             return 0;
         }
-        let raw = u64::from(self.delays_ms.get(self.step).copied().unwrap_or(100));
-        if raw == 0 { 100 } else { raw.max(MIN_PREVIEW_DELAY_MS) }
+        let default_ms = u64::from(DEFAULT_ANIMATION_DELAY_MS);
+        let raw = u64::from(self.delays_ms.get(self.step).copied().unwrap_or(DEFAULT_ANIMATION_DELAY_MS));
+        if raw == 0 { default_ms } else { raw.max(MIN_PREVIEW_DELAY_MS) }
     }
 
     /// Advances to the next playback step (wrapping at the end) and returns the new step index.
@@ -309,8 +309,9 @@ fn hsv_to_rgb(hue_deg: u16) -> [u8; 3] {
 pub enum SetupState {
     /// Step 1: Choose **Stock Backup** path and **Asset Library** folder, then dump and extract.
     BackupAndExtract,
-    /// Step 2 (only on non-1.13 stock firmware): Show non-blocking warning and offer 1.13 file or custom-only fallback.
-    Non113Choice {
+    /// Step 2 (only on unsupported stock firmware): Show non-blocking warning and offer a supported stock firmware file
+    /// or custom-only fallback.
+    UnsupportedStockFirmware {
         /// Saved untouched **Stock Backup** metadata.
         backup: StockBackupInfo,
         /// Target **Asset Library** directory.
@@ -354,30 +355,33 @@ impl SetupState {
                 budget: lib.budget(),
             },
             (ExtractionStatus::UnsupportedFirmware { warning, supported_versions }, _) => {
-                Self::Non113Choice { backup: report.backup, library_dir, warning, supported_versions }
+                Self::UnsupportedStockFirmware { backup: report.backup, library_dir, warning, supported_versions }
             }
-            (ExtractionStatus::Extracted { .. }, None) => Self::Non113Choice {
+            (ExtractionStatus::Extracted { .. }, None) => Self::UnsupportedStockFirmware {
                 backup: report.backup,
                 library_dir,
                 warning: String::from("Automatic extraction did not produce an Asset Library."),
-                supported_versions: vec![String::from("1.13")],
+                supported_versions: ExtractorRegistry::builtin()
+                    .supported_versions()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
             },
         }
     }
 
-    /// Transitions from [`SetupState::Non113Choice`] once an **Asset Library** has been populated (either from a
-    /// user-supplied 1.13 firmware file or initialized as custom-only).
+    /// Transitions from [`SetupState::UnsupportedStockFirmware`] once an **Asset Library** has been populated (either
+    /// from a user-supplied stock firmware file or initialized as custom-only).
     #[must_use]
     pub fn with_library(self, lib: &AssetLibrary) -> Self {
         match self {
-            Self::Non113Choice { backup, library_dir, .. } | Self::ReadyToFlash { backup, library_dir, .. } => {
-                Self::ReadyToFlash {
-                    backup,
-                    library_dir,
-                    library_summary: format_library_summary(lib),
-                    budget: lib.budget(),
-                }
-            }
+            Self::UnsupportedStockFirmware { backup, library_dir, .. }
+            | Self::ReadyToFlash { backup, library_dir, .. } => Self::ReadyToFlash {
+                backup,
+                library_dir,
+                library_summary: format_library_summary(lib),
+                budget: lib.budget(),
+            },
             other => other,
         }
     }
@@ -396,7 +400,7 @@ impl SetupState {
     pub const fn can_flash_combined(&self, has_firmware_selected: bool) -> bool {
         match self {
             Self::ReadyToFlash { budget, .. } => has_firmware_selected && budget.fits,
-            Self::BackupAndExtract | Self::Non113Choice { .. } | Self::Complete { .. } => false,
+            Self::BackupAndExtract | Self::UnsupportedStockFirmware { .. } | Self::Complete { .. } => false,
         }
     }
 
@@ -405,11 +409,26 @@ impl SetupState {
     pub const fn page_name(&self) -> &'static str {
         match self {
             Self::BackupAndExtract => "step-backup",
-            Self::Non113Choice { .. } => "step-non113",
+            Self::UnsupportedStockFirmware { .. } => "step-unsupported",
             Self::ReadyToFlash { .. } => "step-flash",
             Self::Complete { .. } => "step-done",
         }
     }
+}
+
+/// Computes a fresh timestamped pre-write backup path in the same directory as `stock_backup`, guaranteed never to
+/// overwrite `stock_backup` or any existing file.
+#[must_use]
+pub fn pre_write_backup_path(stock_backup: &Path) -> PathBuf {
+    let dir = stock_backup.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut candidate = dir.join(format!("ctrl87-prewrite-backup-{ts}.bin"));
+    let mut suffix = 2u32;
+    while candidate.exists() || candidate == stock_backup {
+        candidate = dir.join(format!("ctrl87-prewrite-backup-{ts}-{suffix}.bin"));
+        suffix += 1;
+    }
+    candidate
 }
 
 /// Maps [`ScaleMode`] to its ComboRow index (`0 = Fit`, `1 = CenterCrop`).
@@ -496,25 +515,6 @@ pub fn import_options_from_controls(
     }
 }
 
-/// Human-readable flash region label for a sector offset.
-#[must_use]
-pub fn region_name(offset: u32) -> &'static str {
-    [
-        (BANK_A_STORAGE, "bank A, Ctrl87 firmware storage"),
-        (BANK_A, "bank A"),
-        (ASSET_PARTITION, "Asset Partition"),
-        (LOADER_EXIT_SECTOR, "Loader exit scratch"),
-        (BANK_B, "bank B"),
-        (KV_STORE, "vendor key-value store (BLE pairing)"),
-        (SETTINGS, "vendor settings"),
-        (CUSTOM_PICTURE, "custom display picture"),
-        (GIF_FRAMES, "display GIF frames"),
-    ]
-    .into_iter()
-    .find(|(range, _)| range.contains(&offset))
-    .map_or("", |(_, name)| name)
-}
-
 /// Formats the pre-write confirmation summary shown to the user before erasing and programming flash.
 #[must_use]
 pub fn format_plan(
@@ -551,7 +551,7 @@ pub fn format_plan(
 
     let _ = writeln!(s, "\nWill erase and program {:#x} bytes ({} run(s)):", plan.bytes(), plan.runs.len());
     for run in &plan.runs {
-        let _ = writeln!(s, "  {:#08x}..{:#08x}  {}", run.start, run.end, region_name(run.start));
+        let _ = writeln!(s, "  {:#08x}..{:#08x}  {}", run.start, run.end, flashmap::region_name(run.start));
     }
     if let Some(bank) = plan.boot.boots {
         let _ = writeln!(s, "\nAfterwards the keyboard will boot bank {bank:?}.");
@@ -736,7 +736,7 @@ mod tests {
         let mut anim = PreviewAnimation::from_slot(&slot);
         assert_eq!(anim.current_delay_ms(), MIN_PREVIEW_DELAY_MS);
         anim.advance();
-        assert_eq!(anim.current_delay_ms(), 100);
+        assert_eq!(anim.current_delay_ms(), u64::from(DEFAULT_ANIMATION_DELAY_MS));
     }
 
     #[test]
@@ -753,7 +753,7 @@ mod tests {
         };
 
         let state = SetupState::from_backup_report(report, PathBuf::from("/tmp/lib"));
-        assert_eq!(state.page_name(), "step-non113");
+        assert_eq!(state.page_name(), "step-unsupported");
         assert!(!state.can_flash_combined(true));
 
         let temp_dir = std::env::temp_dir().join(format!("ctrl87-gtk-test-{}", std::process::id()));
@@ -788,16 +788,6 @@ mod tests {
     }
 
     #[test]
-    fn region_name_maps_asset_partition_and_loader_exit_sector() {
-        assert_eq!(region_name(0x02000), "bank A");
-        assert_eq!(region_name(0x70000), "bank A, Ctrl87 firmware storage");
-        assert_eq!(region_name(0x78000), "Asset Partition");
-        assert_eq!(region_name(0xEC000), "Asset Partition");
-        assert_eq!(region_name(0xED000), "Loader exit scratch");
-        assert_eq!(region_name(0xEE000), "vendor key-value store (BLE pairing)");
-    }
-
-    #[test]
     fn format_plan_includes_budget_and_vendor_warning() {
         let plan = WritePlan {
             after: Vec::new(),
@@ -824,5 +814,29 @@ mod tests {
         assert_eq!(encoding_to_index(opts.encoding), 1);
         assert!((max_frames_to_spin(opts.max_frames) - 24.0).abs() < f64::EPSILON);
         assert_eq!(spin_to_max_frames(0.0), None);
+    }
+
+    #[test]
+    fn pre_write_backup_path_stays_in_same_dir_and_never_collides_with_stock_backup() {
+        let dir = std::env::temp_dir().join(format!("ctrl87-prewrite-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let stock = dir.join("ctrl87-stock-backup-123.bin");
+        std::fs::write(&stock, b"stock").expect("write stock");
+
+        let first = pre_write_backup_path(&stock);
+        assert_eq!(first.parent(), Some(dir.as_path()));
+        assert_ne!(first, stock);
+        assert!(!first.exists());
+
+        // If `first` already exists, a subsequent call chooses a non-colliding path.
+        std::fs::write(&first, b"existing").expect("write first");
+        let second = pre_write_backup_path(&stock);
+        assert_eq!(second.parent(), Some(dir.as_path()));
+        assert_ne!(second, stock);
+        assert_ne!(second, first);
+        assert!(!second.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

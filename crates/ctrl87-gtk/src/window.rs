@@ -16,7 +16,7 @@ use libadwaita::prelude::*;
 
 use crate::assets_view::{AssetManager, AssetManagerCallbacks};
 use crate::setup_dialog::SetupWizard;
-use crate::worker::{self, UiEvent, WriteTarget};
+use crate::worker::{self, UiEvent, WriteOutcome, WriteTarget};
 
 /// Shared UI state held on the GTK main thread.
 struct UiState {
@@ -58,6 +58,13 @@ impl UiState {
             self.progress_label.set_label(label);
             self.progress_bar.set_fraction(0.0);
         }
+        if let Some(mgr) = self.asset_manager.borrow().as_ref() {
+            mgr.sync_busy();
+        }
+    }
+
+    fn set_guided_busy(&self, busy: bool) {
+        self.busy.set(busy);
         if let Some(mgr) = self.asset_manager.borrow().as_ref() {
             mgr.sync_busy();
         }
@@ -143,13 +150,13 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
 
     let backup_btn = gtk4::Button::builder().label("Save Backup…").valign(gtk4::Align::Center).build();
     let backup_row = adw::ActionRow::builder()
-        .title("Full 1 MiB Stock Backup")
+        .title("Full 1 MiB Flash Backup")
         .subtitle("Reads the entire flash twice, compares both reads, and writes a .sha256 sidecar")
         .build();
     backup_row.add_suffix(&backup_btn);
     let backup_group = adw::PreferencesGroup::builder()
         .title("Backup")
-        .description("Stock Backups contain your BLE pairing keys and original vendor firmware. Keep them private.")
+        .description("Flash backups contain your BLE pairing keys and vendor firmware. Keep them private.")
         .build();
     backup_group.add(&backup_row);
 
@@ -209,7 +216,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
 
     let restore_btn = gtk4::Button::builder().label("Choose Backup…").valign(gtk4::Align::Center).build();
     let restore_row = adw::ActionRow::builder()
-        .title("Restore 1 MiB Stock Backup")
+        .title("Restore 1 MiB Flash Backup")
         .subtitle("Restores everything except the boot area (0x0–0x2000), which is never written")
         .build();
     restore_row.add_suffix(&restore_btn);
@@ -372,6 +379,7 @@ fn connect_signals(
         }
         let initial_releases = st.releases.borrow().clone();
         let st_open = Rc::clone(&st);
+        let st_busy = Rc::clone(&st);
         let wiz = SetupWizard::new(
             &st.window,
             st.tx.clone(),
@@ -381,6 +389,9 @@ fn connect_signals(
                 if let Some(mgr) = st_open.asset_manager.borrow().as_ref() {
                     mgr.load_library(dir);
                 }
+            }),
+            Rc::new(move |busy| {
+                st_busy.set_guided_busy(busy);
             }),
         );
         let st_close = Rc::clone(&st);
@@ -422,7 +433,7 @@ fn connect_signals(
             return;
         }
         let dialog =
-            gtk4::FileDialog::builder().title("Save 1 MiB Stock Backup").initial_name(default_backup_name()).build();
+            gtk4::FileDialog::builder().title("Save 1 MiB Flash Backup").initial_name(default_backup_name()).build();
         let st2 = Rc::clone(&st);
         dialog.save(Some(&st.window), gio::Cancellable::NONE, move |res| {
             if let Ok(file) = res
@@ -499,7 +510,7 @@ fn connect_signals(
         if st.busy.get() {
             return;
         }
-        let dialog = gtk4::FileDialog::builder().title("Choose 1 MiB Stock Backup to Restore").build();
+        let dialog = gtk4::FileDialog::builder().title("Choose 1 MiB Flash Backup to Restore").build();
         let st2 = Rc::clone(&st);
         dialog.open(Some(&st.window), gio::Cancellable::NONE, move |res| {
             if let Ok(file) = res
@@ -594,7 +605,7 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
             state.show_error(&e);
         }
         UiEvent::ReleasesLoaded(Ok(rels)) => {
-            if state.busy.get() {
+            if state.busy.get() && state.active_wizard.borrow().is_none() {
                 state.set_busy(false, None, None);
             }
             let labels: Vec<String> = if rels.is_empty() {
@@ -619,8 +630,7 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
         UiEvent::ReleasesLoaded(Err(e)) => {
             if let Some(wiz) = state.active_wizard.borrow().as_ref() {
                 wiz.on_releases_error(&e);
-            }
-            if state.busy.get() {
+            } else if state.busy.get() {
                 state.set_busy(false, None, None);
                 state.show_error(&e);
             }
@@ -631,21 +641,45 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
             }
             if let Some(wiz) = state.active_wizard.borrow().as_ref() {
                 wiz.on_backup_done(res);
+            } else {
+                state.set_busy(false, None, None);
+                if let Err(e) = res {
+                    state.show_error(&e);
+                }
             }
         }
         UiEvent::GuidedFileExtractDone(res) => {
             if let Some(wiz) = state.active_wizard.borrow().as_ref() {
                 wiz.on_file_extract_done(res);
+            } else {
+                state.set_busy(false, None, None);
+                if let Err(e) = res {
+                    state.show_error(&e);
+                }
             }
         }
         UiEvent::GuidedCustomInitDone(res) => {
             if let Some(wiz) = state.active_wizard.borrow().as_ref() {
                 wiz.on_custom_init_done(res);
+            } else {
+                state.set_busy(false, None, None);
+                if let Err(e) = res {
+                    state.show_error(&e);
+                }
             }
         }
         UiEvent::GuidedFlashDone(res) => {
+            if let Err(Error::UsbPermission(_)) = &res {
+                state.udev_banner.set_revealed(true);
+            }
             if let Some(wiz) = state.active_wizard.borrow().as_ref() {
                 wiz.on_flash_done(res);
+            } else {
+                state.set_busy(false, None, None);
+                match res {
+                    Ok(WriteOutcome::Completed(msg) | WriteOutcome::Cancelled(msg)) => state.toast(&msg),
+                    Err(e) => state.show_error(&e),
+                }
             }
         }
     }

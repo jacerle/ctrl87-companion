@@ -12,6 +12,7 @@ crc32fast.workspace = true
 flate2.workspace = true
 gif.workspace = true
 hidapi = { version = "2.6.7", default-features = false, features = ["linux-native-basic-udev"] }
+image.workspace = true
 nusb.workspace = true
 serde.workspace = true
 serde_json.workspace = true

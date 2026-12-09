@@ -1,5 +1,8 @@
 //! `ctrl87-flasher`: GTK 4 / libadwaita frontend for `ctrl87-core`.
 
+mod assets_view;
+mod logic;
+mod setup_dialog;
 mod window;
 mod worker;
 

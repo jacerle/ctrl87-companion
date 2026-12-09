@@ -22,8 +22,8 @@
 
 pub mod abin;
 pub mod api;
-pub mod asset_partition;
 pub mod asset_library;
+pub mod asset_partition;
 pub mod assets;
 pub mod device;
 pub mod error;

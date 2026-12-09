@@ -9,8 +9,8 @@
 
 pub mod display;
 pub mod encode;
-pub mod lighting;
 pub mod extractor;
+pub mod lighting;
 
 use std::path::Path;
 

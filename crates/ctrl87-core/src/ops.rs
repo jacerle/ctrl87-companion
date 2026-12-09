@@ -168,7 +168,10 @@ mod tests {
         clear_boot_mode(&mut dev).unwrap();
 
         assert_eq!(dev.downloads().to_vec(), vec![0xED000..0xEE000]);
-        assert_eq!(&dev.flash()[ASSET_PARTITION.start as usize..ASSET_PARTITION.end as usize], before_assets.as_slice());
+        assert_eq!(
+            &dev.flash()[ASSET_PARTITION.start as usize..ASSET_PARTITION.end as usize],
+            before_assets.as_slice()
+        );
         assert_eq!(&dump[ASSET_PARTITION.start as usize..ASSET_PARTITION.end as usize], before_assets.as_slice());
     }
 }

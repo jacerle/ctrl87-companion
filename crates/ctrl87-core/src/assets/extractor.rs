@@ -15,9 +15,7 @@ use crate::assets::display::{
     BGR_LEN, CUSTOM_SECTOR, DINO_FRAMES, DINO_PTRS, EYES, EYES_SEQ, EYES_SEQ_LEN, GIF_FRAMES, KEY_LABELS, MONO_LEN,
     RAIN_FRAMES, RAIN_PTRS, RGB565_LEN, WHEEL, gif_frame_count,
 };
-use crate::assets::lighting::{
-    BREATH, GRID, RANDOM_ORDER, RINGS, SERPENTINE, SERPENTINE_REV, SPOKES, TWO_FOUNTAINS,
-};
+use crate::assets::lighting::{BREATH, GRID, RANDOM_ORDER, RINGS, SERPENTINE, SERPENTINE_REV, SPOKES, TWO_FOUNTAINS};
 use crate::assets::{FW113_HEADER, Fw113Source, last_record};
 use crate::flashmap::{BANK_A_IMAGE, BANK_B, FLASH_SIZE};
 use crate::{Error, Result};

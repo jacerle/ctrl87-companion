@@ -18,6 +18,8 @@
 //! All paths recorded in `manifest.json` are relative to `<library_dir>/`, so the directory can be moved or archived
 //! freely. The **Stock Backup** (1 MiB flash dump) is stored separately and never modified.
 
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -465,10 +467,7 @@ impl AssetLibrary {
             let meta = std::fs::metadata(&path)
                 .map_err(|source| Error::Io { context: format!("stat {}", path.display()), source })?;
             if meta.len() != LIGHTING_TABLES_LEN as u64 {
-                return Err(Error::Asset(format!(
-                    "{rel} has length {}, expected {LIGHTING_TABLES_LEN}",
-                    meta.len()
-                )));
+                return Err(Error::Asset(format!("{rel} has length {}, expected {LIGHTING_TABLES_LEN}", meta.len())));
             }
         }
         if let Some(rel) = &self.manifest.key_labels {
@@ -488,11 +487,33 @@ impl AssetLibrary {
 }
 
 /// Saves an untouched 1 MiB **Stock Backup** to `path` and returns its size and SHA-256 digest.
+///
+/// Refuses to overwrite an existing file so an untouched factory **Stock Backup** cannot be
+/// clobbered by a later dump.
 pub fn save_stock_backup(path: &Path, flash_data: &[u8]) -> Result<StockBackupInfo> {
     if flash_data.len() != FLASH_SIZE as usize {
         return Err(Error::FlashSize { len: flash_data.len(), expected: FLASH_SIZE });
     }
-    write_file(path, flash_data)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|source| Error::Io { context: format!("creating {}", parent.display()), source })?;
+    }
+    let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => file,
+        Err(source) if source.kind() == ErrorKind::AlreadyExists => {
+            return Err(Error::Io {
+                context: format!("stock backup already exists at {} (refusing to overwrite)", path.display()),
+                source,
+            });
+        }
+        Err(source) => {
+            return Err(Error::Io { context: format!("creating {}", path.display()), source });
+        }
+    };
+    file.write_all(flash_data)
+        .map_err(|source| Error::Io { context: format!("writing {}", path.display()), source })?;
     Ok(StockBackupInfo { path: path.to_path_buf(), size: flash_data.len(), sha256: sha256_hex(flash_data) })
 }
 

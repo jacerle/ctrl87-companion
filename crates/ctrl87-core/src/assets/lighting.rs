@@ -10,15 +10,15 @@ use crate::assets::{Fw113Source, SETTINGS_LEN, SETTINGS_SECTOR, last_record, wri
 use crate::{Error, Result};
 
 // Firmware lighting tables in fw 1.13's linked address space.
-const GRID: u32 = 0x1304_8720; // 17 cols × 6 rows, LED index or 0xFF
-const SERPENTINE: u32 = 0x1304_8884; // 6 lines × 17 slots
-const BREATH: u32 = 0x1304_8964; // 128-byte triangle wave
-const SERPENTINE_REV: u32 = 0x1304_89E4; // 6 lines × 17 slots (bottom-to-top)
+pub(crate) const GRID: u32 = 0x1304_8720; // 17 cols × 6 rows, LED index or 0xFF
+pub(crate) const SERPENTINE: u32 = 0x1304_8884; // 6 lines × 17 slots
+pub(crate) const BREATH: u32 = 0x1304_8964; // 128-byte triangle wave
+pub(crate) const SERPENTINE_REV: u32 = 0x1304_89E4; // 6 lines × 17 slots (bottom-to-top)
 const PICKER_PALETTE: u32 = 0x1304_8A4C; // 102 × RGB (17 × 6 grid cells)
-const RINGS: u32 = 0x1304_8B80; // 9 rings × 12 slots
-const SPOKES: u32 = 0x1304_8BEC; // 17 spokes × 12 slots
-const RANDOM_ORDER: u32 = 0x1304_8CB8; // 102-entry permutation of 0..101
-const TWO_FOUNTAINS: u32 = 0x1304_8D20; // 5 levels × 28 slots
+pub(crate) const RINGS: u32 = 0x1304_8B80; // 9 rings × 12 slots
+pub(crate) const SPOKES: u32 = 0x1304_8BEC; // 17 spokes × 12 slots
+pub(crate) const RANDOM_ORDER: u32 = 0x1304_8CB8; // 102-entry permutation of 0..101
+pub(crate) const TWO_FOUNTAINS: u32 = 0x1304_8D20; // 5 levels × 28 slots
 const COLOURS: u32 = 0x1304_8FBC; // 8 × RGB colour-key table
 const MATRIX_TO_LED: u32 = 0x1304_8FD8; // 96 entries (row * 16 + col -> LED 5..88 or 0xFF)
 /// Default 64-byte general settings block in `.data` (`RAM 0x2000C1C4` -> file offset `0xA1C4`).

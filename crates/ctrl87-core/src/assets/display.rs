@@ -24,22 +24,22 @@ pub const RGB565_LEN: usize = ROWS * COLS * 2;
 // Addresses in fw 1.13's linked view (LINK_BASE + image offset).
 pub(crate) const PIXEL_MAP: u32 = 0x1304_82A0;
 pub(crate) const WHEEL: u32 = 0x1304_8420;
-const KEY_LABELS: u32 = 0x1305_0BA8;
+pub(crate) const KEY_LABELS: u32 = 0x1305_0BA8;
 const KEY_LABEL_SLOTS: usize = 96;
-const EYES_SEQ: u32 = 0x1304_52C4;
-const EYES_SEQ_LEN: usize = 13;
-const EYES: u32 = 0x1304_8E3C;
-const DINO_PTRS: u32 = 0x1304_8EE4;
-const DINO_FRAMES: usize = 24;
-const RAIN_PTRS: u32 = 0x1304_8F44;
-const RAIN_FRAMES: usize = 30;
+pub(crate) const EYES_SEQ: u32 = 0x1304_52C4;
+pub(crate) const EYES_SEQ_LEN: usize = 13;
+pub(crate) const EYES: u32 = 0x1304_8E3C;
+pub(crate) const DINO_PTRS: u32 = 0x1304_8EE4;
+pub(crate) const DINO_FRAMES: usize = 24;
+pub(crate) const RAIN_PTRS: u32 = 0x1304_8F44;
+pub(crate) const RAIN_FRAMES: usize = 30;
 const CUSTOM_DEFAULT: u32 = 0x1300_D05C;
 const GIF_DEFAULT: u32 = 0x1300_D1DC;
 
 // User-uploaded display data in a 1 MiB flash dump.
 const GIF_COUNT_OFF: usize = 59;
-const CUSTOM_SECTOR: usize = 0xFC000;
-const GIF_FRAMES: usize = 0xFD000;
+pub(crate) const CUSTOM_SECTOR: usize = 0xFC000;
+pub(crate) const GIF_FRAMES: usize = 0xFD000;
 const GIF_MAX: usize = 32;
 
 /// Default display tick in ms (`max(speed, 1)` at default display speed `2`).

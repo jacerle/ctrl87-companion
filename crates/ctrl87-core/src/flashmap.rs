@@ -26,11 +26,16 @@ pub const BANK_A: Range<u32> = 0x2000..0x78000;
 pub const BANK_A_STORAGE: Range<u32> = 0x6E000..0x78000;
 /// Where a bank-A image may go.
 pub const BANK_A_IMAGE: Range<u32> = BANK_A.start..BANK_A_STORAGE.start;
-/// Bank B: vendor firmware 1.13, whose display images and lighting tables Ctrl87 firmware reads at runtime.
+/// Bank B (`0x78000`–`0xEE000`, 472 KiB): holds the Asset Partition (`0x78000`–`0xED000`, 468 KiB) and the
+/// permanently reserved ROM-loader exit scratch sector (`0xED000`–`0xEE000`, 4 KiB). On a stock keyboard it holds
+/// vendor firmware 1.13 (`0x78000`–`0xC99A4`) with the tail erased.
 pub const BANK_B: Range<u32> = 0x78000..0xEE000;
-/// An erased sector in bank B, after the end of vendor 1.13's image. The X-Loader's boot mode persists until a
-/// `download`, so a read-only session ends by rewriting this sector with `0xFF`.
-pub const LOADER_EXIT_SECTOR: Range<u32> = 0xD0000..0xD1000;
+/// The Asset Partition inside Bank B (`0x78000`–`0xED000`, 468 KiB = 117 sectors).
+pub const ASSET_PARTITION: Range<u32> = 0x78000..0xED000;
+/// Final 4 KiB sector of Bank B (`0xED000`–`0xEE000`), permanently reserved as the ROM-loader exit scratch sector.
+/// The X-Loader's boot mode persists until a `download`, so a read-only session ends by rewriting this erased sector
+/// with `0xFF` without touching any user assets in [`ASSET_PARTITION`].
+pub const LOADER_EXIT_SECTOR: Range<u32> = 0xED000..0xEE000;
 /// The vendor's `EasyFlash` key-value store (BLE pairing data).
 pub const KV_STORE: Range<u32> = 0xEE000..0xF0000;
 /// The vendor's settings records, one sector per type (general, keymap layers, per-key RGB, battery).

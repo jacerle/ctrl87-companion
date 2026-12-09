@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use crate::abin::AbinError;
+use crate::asset_partition::AssetPartitionError;
 
 /// Everything that can go wrong in `ctrl87-core`.
 #[derive(Debug, thiserror::Error)]
@@ -14,6 +15,9 @@ pub enum Error {
     /// The file is not an image the bootloader would boot.
     #[error("invalid ABIN image: {0}")]
     Abin(#[from] AbinError),
+    /// Invalid Bank B Asset Partition.
+    #[error("invalid asset partition: {0}")]
+    AssetPartition(#[from] AssetPartitionError),
     /// A write range does not start and end on 4 KiB sector boundaries.
     #[error("range {:#x}..{:#x} is not aligned to 4 KiB sectors", .0.start, .0.end)]
     Unaligned(Range<u32>),
@@ -57,7 +61,7 @@ pub enum Error {
     #[error("no CTRL87 found to restart into the loader. {}", crate::device::MANUAL_ENTRY)]
     ManualLoaderEntry,
     /// The sector used to leave the loader cleanly is not erased on this keyboard, so it is not rewritten.
-    #[error("flash sector 0xD0000 is in use on this keyboard; leave the loader by unplugging it and switching it off")]
+    #[error("flash sector 0xED000 is in use on this keyboard; leave the loader by unplugging it and switching it off")]
     ExitSectorInUse,
     /// What was read back after a write differs from what was written.
     #[error("verification failed: {:#x}..{:#x} does not hold what was written", .0.start, .0.end)]

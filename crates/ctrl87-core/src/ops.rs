@@ -139,14 +139,36 @@ mod tests {
     #[test]
     fn clear_boot_mode_rewrites_only_an_erased_exit_sector() {
         let mut flash = device().flash().to_vec();
-        flash[0xD0000..0xD1000].fill(0xFF);
+        flash[0xED000..0xEE000].fill(0xFF);
         let mut dev = MockLoader::new(flash.clone()).unwrap();
         clear_boot_mode(&mut dev).unwrap();
-        assert_eq!(dev.downloads().to_vec(), vec![0xD0000..0xD1000]);
+        assert_eq!(dev.downloads().to_vec(), vec![0xED000..0xEE000]);
         assert_eq!(dev.flash(), flash);
 
         let mut used = device();
         assert!(matches!(clear_boot_mode(&mut used), Err(Error::ExitSectorInUse)));
         assert!(used.downloads().is_empty());
+    }
+
+    #[test]
+    fn dump_and_clear_boot_mode_never_modifies_asset_partition() {
+        use crate::flashmap::ASSET_PARTITION;
+
+        // Fill every byte of the 468 KiB Asset Partition (0x78000..0xED000), including the
+        // old 0xD0000 exit sector, while leaving 0xED000..0xEE000 erased.
+        let mut flash = device().flash().to_vec();
+        for (i, b) in flash[ASSET_PARTITION.start as usize..ASSET_PARTITION.end as usize].iter_mut().enumerate() {
+            *b = u8::try_from((i * 31 + 7) % 251).unwrap();
+        }
+        flash[0xED000..0xEE000].fill(0xFF);
+        let before_assets = flash[ASSET_PARTITION.start as usize..ASSET_PARTITION.end as usize].to_vec();
+
+        let mut dev = MockLoader::new(flash).unwrap();
+        let dump = full_dump(&mut dev, &mut NoProgress, &CancelToken::new()).unwrap();
+        clear_boot_mode(&mut dev).unwrap();
+
+        assert_eq!(dev.downloads().to_vec(), vec![0xED000..0xEE000]);
+        assert_eq!(&dev.flash()[ASSET_PARTITION.start as usize..ASSET_PARTITION.end as usize], before_assets.as_slice());
+        assert_eq!(&dump[ASSET_PARTITION.start as usize..ASSET_PARTITION.end as usize], before_assets.as_slice());
     }
 }

@@ -40,7 +40,7 @@ enum Command {
     EnterLoader,
     /// Leave the loader: the keyboard restarts into its firmware.
     ///
-    /// If nothing was written since the loader was entered, this first rewrites the erased flash sector 0xD0000 with
+    /// If nothing was written since the loader was entered, this first rewrites the erased flash sector 0xED000 with
     /// 0xFF (no content change), which clears the loader's boot mode.
     LeaveLoader {
         #[command(flatten)]
@@ -241,7 +241,7 @@ fn dump(output: &Path, force: bool, stage: &StageArgs) -> CliResult {
     let mut progress = CliProgress { label: "", total: 0 };
     let data = ops::full_dump(&mut session, &mut progress, &CancelToken::new())?;
     save_dump(output, &data)?;
-    eprintln!("leaving the loader (rewrites the erased sector 0xD0000 with 0xFF to clear the boot mode)");
+    eprintln!("leaving the loader (rewrites the erased sector 0xED000 with 0xFF to clear the boot mode)");
     keyboard.close_session(session)?;
     println!("the keyboard restarts into its firmware");
     Ok(())

@@ -34,6 +34,11 @@ pub const SLOT_DESCRIPTOR_LEN: usize = 24;
 /// Maximum number of Display Slots (`u8::MAX`).
 pub const MAX_DISPLAY_SLOTS: usize = 255;
 
+/// Computes the exact packed byte cost of a **Display Slot** (descriptor + pixel frames + optional order/delay tables).
+#[must_use]
+pub const fn slot_packed_bytes(frame_data_len: usize, frame_order_len: usize, delays_len: usize) -> usize {
+    SLOT_DESCRIPTOR_LEN + frame_data_len + frame_order_len * 2 + delays_len * 2
+}
 /// Frame size for `Mono` encoding (`12 × u16 LE`).
 pub const MONO_FRAME_LEN: usize = 24;
 /// Frame size for `Rgb565` encoding (`192 × u16 LE`).
@@ -363,7 +368,7 @@ impl DisplaySlot {
     /// Exact payload byte cost of this slot (descriptor + pixel data + optional order/delay tables).
     #[must_use]
     pub fn packed_bytes(&self) -> usize {
-        SLOT_DESCRIPTOR_LEN + self.frame_data.len() + self.frame_order.len() * 2 + self.delays_ms.len() * 2
+        slot_packed_bytes(self.frame_data.len(), self.frame_order.len(), self.delays_ms.len())
     }
 }
 

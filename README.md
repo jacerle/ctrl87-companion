@@ -19,12 +19,14 @@ Early development. The `ctrl87` CLI can:
 - `ctrl87 dump -o flash.bin`: restart the keyboard into its ROM loader, save the whole 1 MiB flash (read twice and
   compared), and restart it into its firmware.
 - `ctrl87 enter-loader` / `ctrl87 leave-loader`: enter and leave the ROM loader.
-- `ctrl87 flash <image.bin>` / `ctrl87 flash --release <tag|latest>`: write a Ctrl87 firmware image (local file or GitHub release) into bank A (keymap storage and bank B are kept).
+- `ctrl87 flash <image.bin>` / `ctrl87 flash --release <tag|latest>`: write a Ctrl87 firmware image (local file or GitHub release) into bank A (keymap storage and bank B are kept). Pass `--assets <library|pack.bin>` to also flash a Bank B **Asset Partition** in the same loader session.
+- `ctrl87 pack <library> -o <assets.bin>`: pack a local **Asset Library** directory into a binary Bank B **Asset Partition** (`C87A`, max 468 KiB) and print the per-slot budget summary.
+- `ctrl87 flash-assets <library|assets.bin>`: flash a Bank B **Asset Partition** (`0x78000`–`0xED000`) from an **Asset Library** directory or pre-packed `.bin` file without touching bank A or the loader exit sector (`0xED000`).
 - `ctrl87 releases`: list Ctrl87 firmware releases published on GitHub.
-- `ctrl87 install-vendor <0113.bin>`: put the vendor firmware into bank B, where Ctrl87 firmware reads its lighting
-  tables and display images from.
-- `ctrl87 restore <backup.bin>`: restore a full backup, except the boot area.
-- `ctrl87 extract <source>`: extract display pictures/animations (PNG, APNG, GIF) and lighting tables/settings (JSON) from a flash dump or vendor `0113.bin`.
+- `ctrl87 install-vendor <0113.bin>`: install vendor firmware into bank B (warning: overwrites any Bank B **Asset Partition**; modern Ctrl87 firmware reads Lighting Tables, Key Labels, and Display Slots from the Bank B **Asset Partition** instead).
+- `ctrl87 restore <backup.bin>`: restore a full flash backup, except the boot area.
+- `ctrl87 extract <source> --library <dir>`: extract Lighting Tables, Key Labels, stock Display Slots, and legacy custom slots from a **Stock Backup** or supported vendor firmware update file into a local **Asset Library** via the extractor registry. Without `--library`, exports rendered PNG/APNG/GIF display assets and `lighting.json` into `--out`.
+- `ctrl87 import-media <library> <file>`: import a custom PNG, APNG, GIF, or JPEG into a local **Asset Library** as a 16 × 12 **Display Slot** (initializing a custom-only library if none exists yet).
 - `ctrl87 inspect <file>`: check an ABIN firmware image or a flash dump offline, the way the bootloader would.
 
 Every write first saves the whole flash (`--backup-to`), shows which sectors change and which bank will boot, asks

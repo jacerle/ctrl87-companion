@@ -45,14 +45,14 @@ pub enum WriteTarget {
     Restore(Vec<u8>),
 }
 
-/// How the pre-write backup is handled during a write operation.
-enum BackupMode {
-    /// Save the current 1 MiB flash dump to a new file + `.sha256` sidecar before planning.
-    SaveNew(PathBuf),
-    /// Reuse the untouched **Stock Backup** already saved earlier in the guided setup wizard.
-    AlreadySaved(StockBackupInfo),
+/// Outcome of a flash write operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// Write completed (or the device already matched the requested image).
+    Completed(String),
+    /// User cancelled before any sector was erased.
+    Cancelled(String),
 }
-
 /// Events sent from worker threads to the GTK UI thread.
 pub enum UiEvent {
     /// Device detection completed.
@@ -79,7 +79,7 @@ pub enum UiEvent {
     /// Guided setup Step 2b (custom-only library initialization) finished.
     GuidedCustomInitDone(Result<AssetLibrary>),
     /// Guided setup Step 3 (combined Bank A + Bank B flash) finished.
-    GuidedFlashDone(Result<String>),
+    GuidedFlashDone(Result<WriteOutcome>),
 }
 
 /// Forwards `ctrl87-core` [`Progress`] callbacks as [`UiEvent::Progress`] messages.
@@ -194,7 +194,8 @@ pub fn spawn_dump(tx: Sender<UiEvent>, output: PathBuf, cancel: CancelToken) {
 }
 
 /// Guided setup Step 1: takes a verified double-read **Stock Backup** (refusing to overwrite an existing file),
-/// writes its `.sha256` sidecar, attempts automatic extraction into `library_dir`, and ALWAYS closes the loader session.
+/// immediately writes its `.sha256` sidecar, attempts automatic extraction into `library_dir` (preserving the saved
+/// Stock Backup even if extraction fails), and ALWAYS closes the loader session.
 pub fn spawn_guided_backup_and_extract(
     tx: Sender<UiEvent>,
     backup_path: PathBuf,
@@ -210,22 +211,42 @@ pub fn spawn_guided_backup_and_extract(
             keyboard.enter_loader(&found)?;
             let mut session = keyboard.open_session()?;
             let mut progress = ChannelProgress::new(tx.clone());
-            let registry = ExtractorRegistry::builtin();
 
-            let report_res = asset_library::backup_and_extract_from_device(
-                &mut session,
-                &backup_path,
-                &library_dir,
-                &registry,
-                &mut progress,
-                &cancel,
-            );
-            // `backup_and_extract_from_device` does NOT close the loader session — always leave cleanly.
+            let backup_res = asset_library::backup_from_device(&mut session, &backup_path, &mut progress, &cancel);
+            // `backup_from_device` does NOT close the loader session — always leave cleanly.
             let close_res = keyboard.close_session(session);
-            let report = report_res?;
+            let (flash, backup) = backup_res?;
             close_res?;
 
-            write_sha256_sidecar(&report.backup.path, &report.backup.sha256)?;
+            // Write the `.sha256` sidecar immediately after `save_stock_backup` succeeds.
+            write_sha256_sidecar(&backup.path, &backup.sha256)?;
+
+            let registry = ExtractorRegistry::builtin();
+            let report =
+                match AssetLibrary::extract_from_bytes(&library_dir, &flash, &registry, Some(backup.sha256.clone())) {
+                    Ok(ExtractResult::Extracted { library, status }) => {
+                        BackupAndExtractReport { backup, extraction: status, library: Some(library) }
+                    }
+                    Ok(ExtractResult::Unsupported { warning, supported_versions }) => BackupAndExtractReport {
+                        backup,
+                        extraction: asset_library::ExtractionStatus::UnsupportedFirmware {
+                            warning,
+                            supported_versions,
+                        },
+                        library: None,
+                    },
+                    Err(err) => BackupAndExtractReport {
+                        backup,
+                        extraction: asset_library::ExtractionStatus::UnsupportedFirmware {
+                            warning: format!(
+                                "Your Stock Backup was saved untouched, but automatic asset extraction failed: {err}.\n\
+                             You can choose a supported firmware file or initialize a custom-only Asset Library."
+                            ),
+                            supported_versions: registry.supported_versions().into_iter().map(str::to_owned).collect(),
+                        },
+                        library: None,
+                    },
+                };
             Ok((report, library_dir))
         })();
         let _ = tx.send(UiEvent::GuidedBackupDone(res));
@@ -256,14 +277,17 @@ pub fn spawn_guided_init_custom(tx: Sender<UiEvent>, library_dir: PathBuf) {
 /// Executes the full safe write flow with a new mandatory pre-write backup.
 pub fn spawn_write(tx: Sender<UiEvent>, target: WriteTarget, backup_path: PathBuf, cancel: CancelToken) {
     std::thread::spawn(move || {
-        let res = run_write(&tx, target, &BackupMode::SaveNew(backup_path), &cancel);
+        let res = run_write(&tx, target, &backup_path, &cancel).map(|outcome| match outcome {
+            WriteOutcome::Completed(msg) | WriteOutcome::Cancelled(msg) => msg,
+        });
         let _ = tx.send(UiEvent::Finished(res));
         std::thread::sleep(std::time::Duration::from_millis(800));
         let _ = tx.send(UiEvent::Detected(device::detect()));
     });
 }
 
-/// Executes the guided setup Step 3 combined Bank A + Bank B write, preserving the untouched Stock Backup from Step 1.
+/// Executes the guided setup Step 3 combined Bank A + Bank B write, taking a fresh pre-write backup to a separate
+/// timestamped path in the same directory so the untouched Step 1 **Stock Backup** is never modified.
 pub fn spawn_guided_flash(
     tx: Sender<UiEvent>,
     target: WriteTarget,
@@ -271,7 +295,8 @@ pub fn spawn_guided_flash(
     cancel: CancelToken,
 ) {
     std::thread::spawn(move || {
-        let res = run_write(&tx, target, &BackupMode::AlreadySaved(existing_backup), &cancel);
+        let pre_write_path = logic::pre_write_backup_path(&existing_backup.path);
+        let res = run_write(&tx, target, &pre_write_path, &cancel);
         let _ = tx.send(UiEvent::GuidedFlashDone(res));
         std::thread::sleep(std::time::Duration::from_millis(800));
         let _ = tx.send(UiEvent::Detected(device::detect()));
@@ -281,9 +306,9 @@ pub fn spawn_guided_flash(
 fn run_write(
     tx: &Sender<UiEvent>,
     target: WriteTarget,
-    backup_mode: &BackupMode,
+    backup_path: &Path,
     cancel: &CancelToken,
-) -> Result<String> {
+) -> Result<WriteOutcome> {
     let resolved = match target {
         WriteTarget::BankARelease(rel) => {
             let _ = tx.send(UiEvent::Status(format!("Downloading {} ({})…", rel.tag, rel.asset.name)));
@@ -314,15 +339,12 @@ fn run_write(
         }
     };
 
-    let (backup_path, backup_sha) = match backup_mode {
-        BackupMode::SaveNew(path) => match save_dump_with_sidecar(path, &current) {
-            Ok(sha) => (path.clone(), sha),
-            Err(e) => {
-                let _ = keyboard.close_session(session);
-                return Err(e);
-            }
-        },
-        BackupMode::AlreadySaved(info) => (info.path.clone(), info.sha256.clone()),
+    let backup_sha = match save_dump_with_sidecar(backup_path, &current) {
+        Ok(sha) => sha,
+        Err(e) => {
+            let _ = keyboard.close_session(session);
+            return Err(e);
+        }
     };
 
     let plan_res = match &resolved {
@@ -342,7 +364,7 @@ fn run_write(
     };
     if plan.is_empty() {
         keyboard.close_session(session)?;
-        return Ok("The keyboard already holds this; nothing written".into());
+        return Ok(WriteOutcome::Completed("The keyboard already holds this; nothing written".into()));
     }
 
     let boot_differs = matches!(&resolved, WriteTarget::Restore(b) if write::boot_area_differs(&current, b));
@@ -351,14 +373,14 @@ fn run_write(
         _ => None,
     };
     let vendor_warning = matches!(&resolved, WriteTarget::VendorBankB(_));
-    let summary = logic::format_plan(&backup_path, &backup_sha, &plan, boot_differs, asset_pack_bytes, vendor_warning);
+    let summary = logic::format_plan(backup_path, &backup_sha, &plan, boot_differs, asset_pack_bytes, vendor_warning);
 
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     let _ = tx.send(UiEvent::ConfirmWrite { summary, reply: reply_tx });
     let approved = reply_rx.recv().unwrap_or(false);
     if !approved {
         keyboard.close_session(session)?;
-        return Ok("Cancelled; nothing written".into());
+        return Ok(WriteOutcome::Cancelled("Cancelled; nothing written".into()));
     }
 
     if let Err(e) = write::execute(&mut session, &plan, &mut progress, cancel) {
@@ -368,7 +390,7 @@ fn run_write(
         )));
     }
     keyboard.close_session(session)?;
-    Ok(format!("Written and verified ({:#x} bytes); keyboard is restarting", plan.bytes()))
+    Ok(WriteOutcome::Completed(format!("Written and verified ({:#x} bytes); keyboard is restarting", plan.bytes())))
 }
 
 /// Fetches the list of Ctrl87 releases from GitHub on a background thread.

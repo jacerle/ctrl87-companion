@@ -189,6 +189,25 @@ pub fn boot_report(flash: &[u8]) -> BootReport {
     BootReport { banks: Some(banks), boots }
 }
 
+/// Human-readable flash region label for a sector offset.
+#[must_use]
+pub fn region_name(offset: u32) -> &'static str {
+    [
+        (BANK_A_STORAGE, "bank A, Ctrl87 firmware storage"),
+        (BANK_A, "bank A"),
+        (ASSET_PARTITION, "Asset Partition"),
+        (LOADER_EXIT_SECTOR, "Loader exit scratch"),
+        (BANK_B, "bank B"),
+        (KV_STORE, "vendor key-value store (BLE pairing)"),
+        (SETTINGS, "vendor settings"),
+        (CUSTOM_PICTURE, "custom display picture"),
+        (GIF_FRAMES, "display GIF frames"),
+    ]
+    .into_iter()
+    .find(|(range, _)| range.contains(&offset))
+    .map_or("", |(_, name)| name)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -274,5 +293,15 @@ pub(crate) mod tests {
         let mut no_benv = flash_with(Some(&low), Some(&low));
         no_benv[BENV.start as usize] = 0;
         assert_eq!(boot_report(&no_benv), BootReport { banks: None, boots: None });
+    }
+
+    #[test]
+    fn region_name_maps_asset_partition_and_loader_exit_sector() {
+        assert_eq!(region_name(0x02000), "bank A");
+        assert_eq!(region_name(0x70000), "bank A, Ctrl87 firmware storage");
+        assert_eq!(region_name(0x78000), "Asset Partition");
+        assert_eq!(region_name(0xEC000), "Asset Partition");
+        assert_eq!(region_name(0xED000), "Loader exit scratch");
+        assert_eq!(region_name(0xEE000), "vendor key-value store (BLE pairing)");
     }
 }

@@ -4,13 +4,15 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use ctrl87_core::abin::{self, Header};
 use ctrl87_core::api::{CancelToken, KeyboardProfile, Phase, Progress};
-use ctrl87_core::asset_library::{AssetLibrary, BudgetSummary};
+use ctrl87_core::asset_library::{AssetLibrary, BudgetSummary, ExtractResult, ExtractionStatus, MANIFEST_FILE};
 use ctrl87_core::asset_partition::{self, AssetPartition, SlotEncoding};
+use ctrl87_core::assets::extractor::ExtractorRegistry;
+use ctrl87_core::assets::media::{DownscaleFilter, MediaImportOptions, ScaleMode};
 use ctrl87_core::assets::{Fw113Source, display, lighting};
-use ctrl87_core::flashmap::{self, ASSET_PARTITION, BANK_A_IMAGE, BANK_B, Bank, FLASH_SIZE, LOADER_EXIT_SECTOR};
+use ctrl87_core::flashmap::{self, BANK_A_IMAGE, BANK_B, Bank, FLASH_SIZE};
 use ctrl87_core::profile::Ctrl87;
 use ctrl87_core::releases::{self, DEFAULT_REPO, GitHubReleases, ReleaseSource};
 use ctrl87_core::stage::{self, BootxZip, Cache, Container, NationalChipDownload, StageSource};
@@ -128,14 +130,18 @@ enum Command {
         #[command(flatten)]
         write: WriteArgs,
     },
-    /// Extract display pictures/animations (PNG, APNG, GIF) and lighting tables/settings (JSON) from vendor fw 1.13.
+    /// Extract stock assets from a Stock Backup or supported vendor firmware file via the extractor registry.
     ///
-    /// SOURCE is either a 1 MiB flash dump (which also extracts the user's custom display picture, GIF frames, saved
-    /// lighting settings, and custom key-lighting profiles) or the vendor update file (`0113.bin`).
+    /// Pass `--library <DIR>` to create or populate a local Asset Library directory (`manifest.json`, Lighting Tables,
+    /// Key Labels, stock Display Slots, and legacy custom slots). Without `--library`, exports rendered PNG/APNG/GIF
+    /// display assets and `lighting.json` into `--out`.
     Extract {
-        /// A 1 MiB flash dump or vendor fw 1.13 update file (`0113.bin`).
+        /// A 1 MiB Stock Backup or supported vendor firmware update file (e.g. `0113.bin`).
         source: PathBuf,
-        /// Directory to write extracted assets into (`display/` and `lighting.json`).
+        /// Create or populate a local Asset Library directory via the extractor registry.
+        #[arg(long, value_name = "DIR")]
+        library: Option<PathBuf>,
+        /// Directory to write rendered display assets (`display/` and `lighting.json`) when `--library` is not set.
         #[arg(short, long, default_value = "ctrl87-assets")]
         out: PathBuf,
         /// Pixels per LED cell for display PNG/GIF renders.
@@ -148,6 +154,77 @@ enum Command {
         #[arg(long)]
         list: bool,
     },
+    /// Import a custom PNG, APNG, GIF, or JPEG into a local Asset Library as a 16x12 Display Slot.
+    ///
+    /// Opens an existing Asset Library at LIBRARY, or initializes a new custom-only Asset Library if none exists there.
+    ImportMedia {
+        /// Path to the local Asset Library directory.
+        library: PathBuf,
+        /// Path to a PNG, APNG, GIF, or JPEG file to import.
+        file: PathBuf,
+        /// Display name for the new slot [default: filename stem].
+        #[arg(long)]
+        name: Option<String>,
+        /// How non-4:3 media is mapped onto 16x12 (`fit` or `crop`).
+        #[arg(long, value_enum, default_value_t = CliScaleMode::Fit)]
+        scale: CliScaleMode,
+        /// Resampling filter (`smooth` or `nearest`).
+        #[arg(long, value_enum, default_value_t = CliFilter::Smooth)]
+        filter: CliFilter,
+        /// Pixel encoding (`rgb565`, `rgb888`, or `mono`).
+        #[arg(long, value_enum, default_value_t = CliEncoding::Rgb565)]
+        encoding: CliEncoding,
+        /// Optional maximum number of frames to keep (even sampling preserving total duration).
+        #[arg(long)]
+        max_frames: Option<u16>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliScaleMode {
+    Fit,
+    Crop,
+}
+
+impl From<CliScaleMode> for ScaleMode {
+    fn from(value: CliScaleMode) -> Self {
+        match value {
+            CliScaleMode::Fit => Self::Fit,
+            CliScaleMode::Crop => Self::CenterCrop,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliFilter {
+    Smooth,
+    Nearest,
+}
+
+impl From<CliFilter> for DownscaleFilter {
+    fn from(value: CliFilter) -> Self {
+        match value {
+            CliFilter::Smooth => Self::Smooth,
+            CliFilter::Nearest => Self::Nearest,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliEncoding {
+    Rgb565,
+    Rgb888,
+    Mono,
+}
+
+impl From<CliEncoding> for SlotEncoding {
+    fn from(value: CliEncoding) -> Self {
+        match value {
+            CliEncoding::Rgb565 => Self::Rgb565,
+            CliEncoding::Rgb888 => Self::Rgb888,
+            CliEncoding::Mono => Self::Mono,
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -346,7 +423,18 @@ fn main() -> ExitCode {
             read_abin(&update_file).and_then(|d| write_cmd(&Target::VendorBankB(d), &write))
         }
         Command::Restore { backup, write } => read_dump(&backup).and_then(|d| write_cmd(&Target::Restore(d), &write)),
-        Command::Extract { source, out, scale, no_gif, list } => extract(&source, &out, scale, !no_gif, list),
+        Command::Extract { source, library, out, scale, no_gif, list } => {
+            extract(&source, library.as_deref(), &out, scale, !no_gif, list)
+        }
+        Command::ImportMedia { library, file, name, scale, filter, encoding, max_frames } => {
+            let opts = MediaImportOptions {
+                scale_mode: scale.into(),
+                filter: filter.into(),
+                encoding: encoding.into(),
+                max_frames,
+            };
+            import_media_cmd(&library, &file, name.as_deref(), opts)
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -444,12 +532,13 @@ fn load_asset_pack(source: &Path) -> CliResult<(Vec<u8>, PackSummary)> {
         return Err(ctrl87_core::Error::DoesNotFit {
             region: "asset partition",
             len: data.len(),
-            capacity: ASSET_PARTITION.end - ASSET_PARTITION.start,
+            capacity: u32::try_from(asset_partition::MAX_SIZE).expect("MAX_SIZE fits in u32"),
         }
         .into());
     }
     let partition = AssetPartition::parse(&data).map_err(|e| format!("{}: {e}", source.display()))?;
-    let summary = PackSummary::from_partition(&partition, data.len());
+    let packed_len = partition.packed_size().map_err(|e| format!("{}: {e}", source.display()))?;
+    let summary = PackSummary::from_partition(&partition, packed_len);
     Ok((data, summary))
 }
 
@@ -534,7 +623,7 @@ fn write_cmd(target: &Target, args: &WriteArgs) -> CliResult {
 fn describe(plan: &WritePlan) {
     println!("will erase and program {:#x} bytes:", plan.bytes());
     for run in &plan.runs {
-        println!("  {:#08x}..{:#08x}  {}", run.start, run.end, region_name(run.start));
+        println!("  {:#08x}..{:#08x}  {}", run.start, run.end, flashmap::region_name(run.start));
     }
     if let Some(banks) = &plan.boot.banks {
         for bank in banks {
@@ -547,24 +636,6 @@ fn describe(plan: &WritePlan) {
     if let Some(bank) = plan.boot.boots {
         println!("the keyboard will boot bank {bank:?}");
     }
-}
-
-fn region_name(offset: u32) -> &'static str {
-    use flashmap::{BANK_A, BANK_A_STORAGE, CUSTOM_PICTURE, GIF_FRAMES, KV_STORE, SETTINGS};
-    [
-        (BANK_A_STORAGE, "bank A, Ctrl87 firmware storage"),
-        (BANK_A, "bank A"),
-        (ASSET_PARTITION, "Asset Partition"),
-        (LOADER_EXIT_SECTOR, "Loader exit scratch"),
-        (BANK_B, "bank B"),
-        (KV_STORE, "vendor key-value store (BLE pairing)"),
-        (SETTINGS, "vendor settings"),
-        (CUSTOM_PICTURE, "custom display picture"),
-        (GIF_FRAMES, "display GIF frames"),
-    ]
-    .into_iter()
-    .find(|(range, _)| range.contains(&offset))
-    .map_or("", |(_, name)| name)
 }
 
 fn confirm() -> CliResult<bool> {
@@ -685,49 +756,141 @@ fn download_release(repo: &str, selector: &str) -> CliResult<Vec<u8>> {
     Ok(bytes)
 }
 
-fn extract(source: &Path, out: &Path, scale: u32, write_gif: bool, list: bool) -> CliResult {
-    let data = read_file(source)?;
-    let fw = Fw113Source::parse(&data)?;
-    if list {
-        println!(
-            "fw 1.13 at file offset {:#X}; pixel map = 89 + 16 r + c: {}",
-            fw.base_offset(),
-            display::check_pixel_map(&fw)?
-        );
-        for group in display::extract_groups(&fw)? {
-            let non_empty = group.frames.iter().filter(|f| f.lit_pixels() > 0).count();
-            println!(
-                "{:<13} {:<6} {:>3} images, {:>3} with pixels  {}",
-                group.name,
-                group.format,
-                group.frames.len(),
-                non_empty,
-                group.location
-            );
+fn extract_to_library(lib_dir: &Path, data: &[u8], registry: &ExtractorRegistry) -> CliResult {
+    let backup_sha = (data.len() == FLASH_SIZE as usize).then(|| stage::sha256_hex(data));
+    let (lib, status) = if lib_dir.join(MANIFEST_FILE).exists() {
+        let mut existing = AssetLibrary::open(lib_dir)?;
+        let status = existing.populate_from_stock_bytes(data, registry, backup_sha)?;
+        (existing, status)
+    } else {
+        match AssetLibrary::extract_from_bytes(lib_dir, data, registry, backup_sha)? {
+            ExtractResult::Extracted { library, status } => (library, status),
+            ExtractResult::Unsupported { warning, .. } => return Err(warning.into()),
         }
-        let light = lighting::extract_lighting(&fw)?;
+    };
+    match status {
+        ExtractionStatus::Extracted {
+            profile_id,
+            firmware_version,
+            slot_count,
+            has_legacy_custom_picture,
+            has_legacy_custom_gif,
+            ..
+        } => {
+            println!(
+                "extracted stock fw {firmware_version} ({profile_id}, {slot_count} stock/legacy slot(s), \
+                 legacy picture: {}, legacy GIF: {}) into {}",
+                if has_legacy_custom_picture { "yes" } else { "no" },
+                if has_legacy_custom_gif { "yes" } else { "no" },
+                lib_dir.display(),
+            );
+            let summary = PackSummary::from_library(&lib.budget());
+            print!("{}", summary.format());
+            Ok(())
+        }
+        ExtractionStatus::UnsupportedFirmware { warning, .. } => Err(warning.into()),
+    }
+}
+
+fn extract(source: &Path, library: Option<&Path>, out: &Path, scale: u32, write_gif: bool, list: bool) -> CliResult {
+    let data = read_file(source)?;
+    let registry = ExtractorRegistry::builtin();
+
+    if let Some(lib_dir) = library {
+        return extract_to_library(lib_dir, &data, &registry);
+    }
+
+    let Some((_, detected)) = registry.detect(&data) else {
+        let versions = registry.supported_versions().join(", ");
+        return Err(
+            format!("{}: unsupported firmware image (supported stock versions: {versions})", source.display()).into()
+        );
+    };
+
+    if detected.profile_id == "fw-1.13" {
+        let fw = Fw113Source::parse(&data)?;
+        if list {
+            println!(
+                "fw {} ({}) at file offset {:#X}; pixel map = 89 + 16 r + c: {}",
+                detected.firmware_version,
+                detected.profile_id,
+                fw.base_offset(),
+                display::check_pixel_map(&fw)?
+            );
+            for group in display::extract_groups(&fw)? {
+                let non_empty = group.frames.iter().filter(|f| f.lit_pixels() > 0).count();
+                println!(
+                    "{:<13} {:<6} {:>3} images, {:>3} with pixels  {}",
+                    group.name,
+                    group.format,
+                    group.frames.len(),
+                    non_empty,
+                    group.location
+                );
+            }
+            let light = lighting::extract_lighting(&fw)?;
+            println!(
+                "lighting      json   hue wheel ({}), breath ({}), colours ({}), saved settings: {}, custom profiles: {}",
+                light.hue_wheel.len(),
+                light.breath_curve.len(),
+                light.colour_table.len(),
+                if light.saved_settings.is_some() { "yes" } else { "no" },
+                light.custom_profiles.as_ref().map_or(0, Vec::len),
+            );
+            return Ok(());
+        }
+
+        let display_dir = out.join("display");
+        let report = display::write_display_assets(&fw, &display_dir, display::RenderOptions { scale, write_gif })?;
+        let lighting_path = out.join("lighting.json");
+        lighting::write_lighting_json(&fw, &lighting_path)?;
         println!(
-            "lighting      json   hue wheel ({}), breath ({}), colours ({}), saved settings: {}, custom profiles: {}",
-            light.hue_wheel.len(),
-            light.breath_curve.len(),
-            light.colour_table.len(),
-            if light.saved_settings.is_some() { "yes" } else { "no" },
-            light.custom_profiles.as_ref().map_or(0, Vec::len),
+            "extracted {} display files ({}) and {} to {}",
+            report.files_written,
+            report.groups.join(", "),
+            lighting_path.display(),
+            out.display()
         );
         return Ok(());
     }
 
-    let display_dir = out.join("display");
-    let report = display::write_display_assets(&fw, &display_dir, display::RenderOptions { scale, write_gif })?;
-    let lighting_path = out.join("lighting.json");
-    lighting::write_lighting_json(&fw, &lighting_path)?;
+    let Some(extracted) = registry.extract(&data)? else {
+        return Err(format!("{}: extractor profile {} did not match", source.display(), detected.profile_id).into());
+    };
+    if list {
+        println!(
+            "fw {} ({}) at file offset {:#X}: {} Display Slot(s)",
+            extracted.firmware_version,
+            extracted.profile_id,
+            detected.base_offset,
+            extracted.display_slots.len(),
+        );
+        for slot in &extracted.display_slots {
+            println!("  - {:<24} {} frame(s)", slot.id, slot.slot.frame_count);
+        }
+        return Ok(());
+    }
+    Err(format!("profile {} supports Asset Library extraction; pass `--library <DIR>`", extracted.profile_id).into())
+}
+
+fn import_media_cmd(library: &Path, file: &Path, name: Option<&str>, opts: MediaImportOptions) -> CliResult {
+    let mut lib = if library.join(MANIFEST_FILE).exists() {
+        AssetLibrary::open(library)?
+    } else {
+        let lib = AssetLibrary::init_custom_only(library)?;
+        println!("initialized custom-only Asset Library at {}", library.display());
+        lib
+    };
+    let entry = lib.import_media_file(file, name, opts)?;
     println!(
-        "extracted {} display files ({}) and {} to {}",
-        report.files_written,
-        report.groups.join(", "),
-        lighting_path.display(),
-        out.display()
+        "imported '{}' as slot '{}' ({} frame(s), {} bytes)",
+        entry.name,
+        entry.id,
+        entry.frame_count,
+        entry.packed_bytes(),
     );
+    let summary = PackSummary::from_library(&lib.budget());
+    print!("{}", summary.format());
     Ok(())
 }
 
@@ -757,16 +920,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
-    }
-
-    #[test]
-    fn region_name_maps_asset_partition_and_loader_exit_sector() {
-        assert_eq!(region_name(0x02000), "bank A");
-        assert_eq!(region_name(0x70000), "bank A, Ctrl87 firmware storage");
-        assert_eq!(region_name(0x78000), "Asset Partition");
-        assert_eq!(region_name(0xEC000), "Asset Partition");
-        assert_eq!(region_name(0xED000), "Loader exit scratch");
-        assert_eq!(region_name(0xEE000), "vendor key-value store (BLE pairing)");
     }
 
     #[test]
@@ -835,5 +988,105 @@ mod tests {
         oversized.resize(asset_partition::MAX_SIZE + 1, 0xFF);
         std::fs::write(&over_bin, &oversized).expect("write oversized");
         assert!(load_asset_pack(&over_bin).is_err());
+    }
+
+    #[test]
+    fn load_asset_pack_reports_parsed_packed_size_for_ff_padded_bin() {
+        let tmp = TempDir::new("padded-bin");
+        let lib_dir = tmp.path().join("lib");
+        let out_bin = tmp.path().join("assets.bin");
+        let padded_bin = tmp.path().join("assets-padded.bin");
+
+        let mut lib = AssetLibrary::init_custom_only(&lib_dir).expect("init library");
+        let frame = ctrl87_core::assets::encode::RasterImage { width: 16, height: 12, rgb: vec![0x40; 16 * 12 * 3] };
+        let png = ctrl87_core::assets::encode::encode_png(&[&frame], None).expect("encode png");
+        let png_path = tmp.path().join("icon.png");
+        std::fs::write(&png_path, &png).expect("write png");
+        lib.import_media_file(&png_path, Some("Icon"), MediaImportOptions::default()).expect("import icon");
+
+        pack_cmd(&lib_dir, &out_bin).expect("pack_cmd");
+        let exact = std::fs::read(&out_bin).expect("read exact pack");
+
+        let mut padded = exact.clone();
+        padded.resize(asset_partition::MAX_SIZE, 0xFF);
+        std::fs::write(&padded_bin, &padded).expect("write padded pack");
+
+        let (_bytes, summary) = load_asset_pack(&padded_bin).expect("load padded bin");
+        assert_eq!(summary.total_bytes, exact.len(), "must report parsed packed size, not 0xFF-padded file length");
+        assert!(summary.total_bytes < padded.len());
+    }
+
+    #[test]
+    fn cli_parses_extract_library_and_import_media_workflow() {
+        let cli = Cli::try_parse_from(["ctrl87", "extract", "stock.bin", "--library", "my-lib"])
+            .expect("parse extract --library");
+        assert!(matches!(
+            cli.command,
+            Command::Extract { source, library: Some(lib), .. }
+                if source == Path::new("stock.bin") && lib == Path::new("my-lib")
+        ));
+
+        let cli = Cli::try_parse_from([
+            "ctrl87",
+            "import-media",
+            "my-lib",
+            "anim.gif",
+            "--name",
+            "Wave",
+            "--scale",
+            "crop",
+            "--filter",
+            "nearest",
+            "--encoding",
+            "rgb888",
+            "--max-frames",
+            "12",
+        ])
+        .expect("parse import-media");
+        assert!(matches!(
+            cli.command,
+            Command::ImportMedia {
+                library,
+                file,
+                name: Some(name),
+                scale: CliScaleMode::Crop,
+                filter: CliFilter::Nearest,
+                encoding: CliEncoding::Rgb888,
+                max_frames: Some(12),
+            } if library == Path::new("my-lib") && file == Path::new("anim.gif") && name == "Wave"
+        ));
+    }
+
+    #[test]
+    fn cli_import_media_and_extract_unsupported_behave_cleanly() {
+        let tmp = TempDir::new("cli-library-workflow");
+        let lib_dir = tmp.path().join("my-lib");
+        let out_bin = tmp.path().join("assets.bin");
+
+        let frame = ctrl87_core::assets::encode::RasterImage { width: 16, height: 12, rgb: vec![0x77; 16 * 12 * 3] };
+        let png = ctrl87_core::assets::encode::encode_png(&[&frame], None).expect("encode png");
+        let png_path = tmp.path().join("badge.png");
+        std::fs::write(&png_path, &png).expect("write png");
+
+        // Importing into a non-existent library initializes a custom-only Asset Library.
+        import_media_cmd(&lib_dir, &png_path, Some("Badge"), MediaImportOptions::default())
+            .expect("import into new library");
+        // Importing a second image appends to the existing library.
+        import_media_cmd(&lib_dir, &png_path, Some("Badge 2"), MediaImportOptions::default())
+            .expect("import into existing library");
+
+        let lib = AssetLibrary::open(&lib_dir).expect("open library");
+        assert_eq!(lib.manifest().slots.len(), 2);
+
+        pack_cmd(&lib_dir, &out_bin).expect("pack library");
+        let (_bytes, summary) = load_asset_pack(&out_bin).expect("load packed bin");
+        assert_eq!(summary.enabled_slots, 2);
+
+        // Unsupported source fails cleanly with supported versions listed.
+        let bad_fw = tmp.path().join("unknown.bin");
+        std::fs::write(&bad_fw, vec![0xFFu8; 256]).expect("write unknown");
+        let err = extract(&bad_fw, Some(&tmp.path().join("unused-lib")), tmp.path(), 24, true, false)
+            .expect_err("unsupported firmware must error");
+        assert!(err.to_string().contains("1.13"), "error should mention supported versions: {err}");
     }
 }

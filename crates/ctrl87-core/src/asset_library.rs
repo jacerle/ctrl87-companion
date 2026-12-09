@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::{CancelToken, Progress, Transport};
 use crate::asset_partition::{
     AssetPartition, DisplaySlot, HEADER_LEN, KEY_LABELS_LEN, KeyLabelsData, LIGHTING_TABLES_LEN, LightingTablesData,
-    MAX_DISPLAY_SLOTS, MAX_SIZE, SLOT_DESCRIPTOR_LEN, SLOT_TABLE_HEADER_LEN, SlotEncoding,
+    MAX_DISPLAY_SLOTS, MAX_SIZE, SLOT_TABLE_HEADER_LEN, SlotEncoding, slot_packed_bytes,
 };
 use crate::assets::extractor::{ExtractedStockAssets, ExtractorRegistry, SlotOrigin};
 use crate::assets::media::{MediaImportOptions, import_media};
@@ -129,10 +129,11 @@ impl SlotEntry {
     /// Exact packed byte cost of this slot when enabled (24 B descriptor + pixel frames + optional order/delay tables).
     #[must_use]
     pub fn packed_bytes(&self) -> usize {
-        SLOT_DESCRIPTOR_LEN
-            + usize::from(self.frame_count) * self.encoding.frame_bytes()
-            + self.frame_order.len() * 2
-            + self.delays_ms.len() * 2
+        slot_packed_bytes(
+            usize::from(self.frame_count) * self.encoding.frame_bytes(),
+            self.frame_order.len(),
+            self.delays_ms.len(),
+        )
     }
 }
 
@@ -261,7 +262,10 @@ pub struct AssetLibrary {
 impl AssetLibrary {
     /// Initializes an empty custom-only **Asset Library** at `dir` (no stock **Lighting Tables**, **Key Labels**, or
     /// stock **Display Slots**).
+    ///
+    /// Refuses to overwrite an existing `manifest.json` so existing libraries and custom slots are never clobbered.
     pub fn init_custom_only(dir: &Path) -> Result<Self> {
+        ensure_no_existing_library(dir)?;
         let slots_dir = dir.join(SLOTS_DIR);
         std::fs::create_dir_all(&slots_dir)
             .map_err(|source| Error::Io { context: format!("creating {}", slots_dir.display()), source })?;
@@ -279,11 +283,15 @@ impl AssetLibrary {
     }
 
     /// Creates and writes an **Asset Library** at `dir` from already-extracted stock assets.
+    ///
+    /// Refuses to overwrite an existing `manifest.json`; use [`Self::populate_from_stock_bytes`] on an opened library
+    /// to refresh stock assets while preserving custom slots, slot order, and enabled state.
     pub fn from_extracted(
         dir: &Path,
         extracted: &ExtractedStockAssets,
         stock_backup_sha256: Option<String>,
     ) -> Result<Self> {
+        ensure_no_existing_library(dir)?;
         let slots_dir = dir.join(SLOTS_DIR);
         std::fs::create_dir_all(&slots_dir)
             .map_err(|source| Error::Io { context: format!("creating {}", slots_dir.display()), source })?;
@@ -404,7 +412,8 @@ impl AssetLibrary {
     }
 
     /// Populates (or refreshes) stock **Lighting Tables**, **Key Labels**, and stock **Display Slots** from `data`
-    /// into this library, preserving any existing `Custom` slots.
+    /// into this library, preserving any existing `Custom` slots as well as the user's slot order and `enabled` state
+    /// for already-present stock/legacy slot IDs.
     pub fn populate_from_stock_bytes(
         &mut self,
         data: &[u8],
@@ -423,31 +432,46 @@ impl AssetLibrary {
         write_file(&self.dir.join(LIGHTING_TABLES_FILE), &extracted.lighting_tables.to_bytes())?;
         write_file(&self.dir.join(KEY_LABELS_FILE), &extracted.key_labels.to_bytes())?;
 
-        let custom_slots: Vec<SlotEntry> =
-            self.manifest.slots.iter().filter(|s| s.origin == SlotOrigin::Custom).cloned().collect();
-
-        let mut slots = Vec::with_capacity(extracted.display_slots.len() + custom_slots.len());
+        let mut extracted_order = Vec::with_capacity(extracted.display_slots.len());
+        let mut extracted_by_id = HashMap::with_capacity(extracted.display_slots.len());
         for item in &extracted.display_slots {
             let rel = format!("{SLOTS_DIR}/{}.bin", item.id);
             let abs = resolve_relative_path(&self.dir, &rel)?;
             write_file(&abs, &item.slot.frame_data)?;
-            slots.push(SlotEntry {
-                id: item.id.clone(),
-                name: item.name.clone(),
-                origin: item.origin,
-                enabled: true,
-                encoding: item.slot.encoding,
-                flags: item.slot.flags,
-                frame_count: item.slot.frame_count,
-                default_delay_ms: item.slot.default_delay_ms,
-                frame_order: item.slot.frame_order.clone(),
-                delays_ms: item.slot.delays_ms.clone(),
-                data_file: rel,
-                import: None,
-            });
+            extracted_order.push(item.id.clone());
+            extracted_by_id.insert(
+                item.id.clone(),
+                SlotEntry {
+                    id: item.id.clone(),
+                    name: item.name.clone(),
+                    origin: item.origin,
+                    enabled: true,
+                    encoding: item.slot.encoding,
+                    flags: item.slot.flags,
+                    frame_count: item.slot.frame_count,
+                    default_delay_ms: item.slot.default_delay_ms,
+                    frame_order: item.slot.frame_order.clone(),
+                    delays_ms: item.slot.delays_ms.clone(),
+                    data_file: rel,
+                    import: None,
+                },
+            );
         }
-        slots.extend(custom_slots);
 
+        let mut slots = Vec::with_capacity(self.manifest.slots.len() + extracted_by_id.len());
+        for existing in &self.manifest.slots {
+            if existing.origin == SlotOrigin::Custom {
+                slots.push(existing.clone());
+            } else if let Some(mut refreshed) = extracted_by_id.remove(&existing.id) {
+                refreshed.enabled = existing.enabled;
+                slots.push(refreshed);
+            }
+        }
+        for id in extracted_order {
+            if let Some(new_slot) = extracted_by_id.remove(&id) {
+                slots.push(new_slot);
+            }
+        }
         self.manifest.source = LibrarySource::StockExtracted {
             profile_id: extracted.profile_id.clone(),
             firmware_version: extracted.firmware_version.clone(),
@@ -895,9 +919,21 @@ fn unsupported_warning(registry: &ExtractorRegistry) -> (String, Vec<String>) {
     let list = if versions.is_empty() { "none".to_owned() } else { versions.join(", ") };
     let warning = format!(
         "Automatic asset extraction currently supports stock firmware {list}; your Stock Backup was saved untouched. \
-         You can supply a stock 1.13 firmware file or initialize a custom-only Asset Library."
+         You can supply a supported stock firmware file ({list}) or initialize a custom-only Asset Library."
     );
     (warning, versions)
+}
+
+fn ensure_no_existing_library(dir: &Path) -> Result<()> {
+    let manifest_path = dir.join(MANIFEST_FILE);
+    if manifest_path.exists() {
+        return Err(Error::Asset(format!(
+            "an Asset Library already exists at {} (refusing to overwrite {})",
+            dir.display(),
+            manifest_path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn resolve_relative_path(base: &Path, rel: &str) -> Result<PathBuf> {

@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use crate::abin;
 use crate::api::{CancelToken, Phase, Progress, Transport};
-use crate::asset_partition::AssetPartition;
+use crate::asset_partition::{AssetPartition, MAX_SIZE as ASSET_PARTITION_MAX_SIZE};
 use crate::flashmap::{
     self, ASSET_PARTITION, BANK_A, BANK_A_IMAGE, BANK_B, BOOT_AREA, Bank, BootReport, FLASH_SIZE, RESTORE, SECTOR,
 };
@@ -118,9 +118,12 @@ pub fn plan_bank_a_and_assets(current: &[u8], image: &[u8], pack: &[u8]) -> Resu
 }
 
 fn validate_asset_partition_pack(pack: &[u8]) -> Result<()> {
-    let capacity = ASSET_PARTITION.end - ASSET_PARTITION.start;
-    if pack.len() > capacity as usize {
-        return Err(Error::DoesNotFit { region: "asset partition", len: pack.len(), capacity });
+    if pack.len() > ASSET_PARTITION_MAX_SIZE {
+        return Err(Error::DoesNotFit {
+            region: "asset partition",
+            len: pack.len(),
+            capacity: u32::try_from(ASSET_PARTITION_MAX_SIZE).expect("MAX_SIZE fits in u32"),
+        });
     }
     AssetPartition::parse(pack)?;
     Ok(())

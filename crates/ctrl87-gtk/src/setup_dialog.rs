@@ -1,6 +1,6 @@
 //! Guided First-Time Setup wizard (`adw::Dialog`) walking a new user from a stock keyboard to:
 //! 1. Untouched **Stock Backup** + automatic **Asset Library** extraction
-//! 2. Non-1.13 warning and fallback choice (supply a 1.13 file or continue custom-only) when needed
+//! 2. Unsupported stock firmware warning and fallback choice (supply a supported firmware file or continue custom-only)
 //! 3. Combined RMK (Bank A) + **Asset Partition** (Bank B) flash in one loader session
 
 use std::cell::{Cell, RefCell};
@@ -10,7 +10,7 @@ use std::sync::mpsc::Sender;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ctrl87_core::api::CancelToken;
-use ctrl87_core::asset_library::{AssetLibrary, BackupAndExtractReport, ExtractResult};
+use ctrl87_core::asset_library::{AssetLibrary, BackupAndExtractReport, ExtractResult, MANIFEST_FILE};
 use ctrl87_core::releases::Release;
 use ctrl87_core::{Error, abin};
 use gtk4::{gio, glib};
@@ -18,7 +18,7 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::logic::{BudgetDisplay, SetupState};
-use crate::worker::{self, UiEvent, WriteTarget};
+use crate::worker::{self, UiEvent, WriteOutcome, WriteTarget};
 
 /// Controller for the Guided First-Time Setup wizard dialog.
 pub struct SetupWizard {
@@ -26,6 +26,7 @@ pub struct SetupWizard {
     window: adw::ApplicationWindow,
     tx: Sender<UiEvent>,
     on_open_library: Rc<dyn Fn(&Path)>,
+    on_busy_changed: Rc<dyn Fn(bool)>,
 
     state: RefCell<SetupState>,
     busy: Cell<bool>,
@@ -50,10 +51,11 @@ pub struct SetupWizard {
     library_dir_row: adw::ActionRow,
     start_backup_btn: gtk4::Button,
 
-    // Step 2 (non-1.13) widgets
-    non113_backup_row: adw::ActionRow,
-    non113_warning_label: gtk4::Label,
-    choose_113_btn: gtk4::Button,
+    // Step 2 (unsupported stock firmware) widgets
+    unsupported_backup_row: adw::ActionRow,
+    unsupported_warning_label: gtk4::Label,
+    choose_supported_row: adw::ActionRow,
+    choose_supported_btn: gtk4::Button,
     custom_only_btn: gtk4::Button,
 
     // Step 3 (ready to flash) widgets
@@ -80,6 +82,7 @@ impl SetupWizard {
         tx: Sender<UiEvent>,
         initial_releases: Vec<Release>,
         on_open_library: Rc<dyn Fn(&Path)>,
+        on_busy_changed: Rc<dyn Fn(bool)>,
     ) -> Rc<Self> {
         let dialog =
             adw::Dialog::builder().title("Guided First-Time Setup").content_width(640).content_height(560).build();
@@ -132,9 +135,9 @@ impl SetupWizard {
         step1_page.add(&step1_action_group);
         stack.add_named(&step1_page, Some("step-backup"));
 
-        // --- Step 2: Non-1.13 Warning & Choice ---
-        let non113_backup_row = adw::ActionRow::builder().title("Stock Backup Saved").subtitle("—").build();
-        let non113_warning_label = gtk4::Label::builder()
+        // --- Step 2: Unsupported Stock Firmware Warning & Choice ---
+        let unsupported_backup_row = adw::ActionRow::builder().title("Stock Backup Saved").subtitle("—").build();
+        let unsupported_warning_label = gtk4::Label::builder()
             .halign(gtk4::Align::Start)
             .wrap(true)
             .margin_top(8)
@@ -143,18 +146,18 @@ impl SetupWizard {
             .margin_end(12)
             .css_classes(["warning"])
             .build();
-        let warn_frame = gtk4::Frame::builder().child(&non113_warning_label).build();
+        let warn_frame = gtk4::Frame::builder().child(&unsupported_warning_label).build();
 
-        let choose_113_btn = gtk4::Button::builder()
-            .label("Choose 1.13 Firmware File…")
+        let choose_supported_btn = gtk4::Button::builder()
+            .label("Choose Stock Firmware File…")
             .css_classes(["suggested-action"])
             .valign(gtk4::Align::Center)
             .build();
-        let choose_113_row = adw::ActionRow::builder()
-            .title("Extract from a Vendor 1.13 File")
-            .subtitle("Pick a vendor 0113.bin update file or a fw 1.13 Stock Backup to populate stock assets")
+        let choose_supported_row = adw::ActionRow::builder()
+            .title("Extract from a Supported Stock Firmware File")
+            .subtitle("Pick a supported vendor update file or Stock Backup to populate stock assets")
             .build();
-        choose_113_row.add_suffix(&choose_113_btn);
+        choose_supported_row.add_suffix(&choose_supported_btn);
 
         let custom_only_btn =
             gtk4::Button::builder().label("Use Custom-Only Library").valign(gtk4::Align::Center).build();
@@ -165,20 +168,20 @@ impl SetupWizard {
         custom_only_row.add_suffix(&custom_only_btn);
 
         let step2_status_group = adw::PreferencesGroup::builder()
-            .title("Step 2 of 3: Non-1.13 Stock Firmware Detected")
+            .title("Step 2 of 3: Unsupported Stock Firmware Detected")
             .description("Your Stock Backup is safely saved. Choose how to populate your local Asset Library:")
             .build();
-        step2_status_group.add(&non113_backup_row);
+        step2_status_group.add(&unsupported_backup_row);
         step2_status_group.add(&warn_frame);
 
         let step2_choices_group = adw::PreferencesGroup::builder().title("Choose Next Step").build();
-        step2_choices_group.add(&choose_113_row);
+        step2_choices_group.add(&choose_supported_row);
         step2_choices_group.add(&custom_only_row);
 
         let step2_page = adw::PreferencesPage::new();
         step2_page.add(&step2_status_group);
         step2_page.add(&step2_choices_group);
-        stack.add_named(&step2_page, Some("step-non113"));
+        stack.add_named(&step2_page, Some("step-unsupported"));
 
         // --- Step 3: Flash RMK Firmware + Asset Partition ---
         let flash_backup_row = adw::ActionRow::builder().title("Stock Backup").subtitle("—").build();
@@ -298,6 +301,7 @@ impl SetupWizard {
             window: window.clone(),
             tx,
             on_open_library,
+            on_busy_changed,
             state: RefCell::new(SetupState::BackupAndExtract),
             busy: Cell::new(false),
             cancel: RefCell::new(None),
@@ -312,9 +316,10 @@ impl SetupWizard {
             backup_path_row,
             library_dir_row,
             start_backup_btn: start_backup_btn.clone(),
-            non113_backup_row,
-            non113_warning_label,
-            choose_113_btn: choose_113_btn.clone(),
+            unsupported_backup_row,
+            unsupported_warning_label,
+            choose_supported_row,
+            choose_supported_btn: choose_supported_btn.clone(),
             custom_only_btn: custom_only_btn.clone(),
             flash_backup_row,
             flash_library_row,
@@ -334,7 +339,7 @@ impl SetupWizard {
             &choose_backup_btn,
             &choose_lib_btn,
             &start_backup_btn,
-            &choose_113_btn,
+            &choose_supported_btn,
             &custom_only_btn,
             &load_releases_btn,
             &flash_release_btn,
@@ -429,14 +434,13 @@ impl SetupWizard {
     }
 
     /// Handles completion of Step 3 (combined Bank A + Bank B flash).
-    pub fn on_flash_done(&self, res: Result<String, Error>) {
+    pub fn on_flash_done(&self, res: Result<WriteOutcome, Error>) {
         self.set_busy(false, None, None);
         match res {
-            Ok(msg) => {
-                if msg.starts_with("Cancelled") {
-                    self.show_warning("Flash Cancelled", &msg);
-                    return;
-                }
+            Ok(WriteOutcome::Cancelled(msg)) => {
+                self.show_warning("Flash Cancelled", &msg);
+            }
+            Ok(WriteOutcome::Completed(msg)) => {
                 let cur = self.state.borrow().clone();
                 *self.state.borrow_mut() = cur.with_flash_complete(msg);
                 self.sync_ui();
@@ -460,6 +464,8 @@ impl SetupWizard {
 
     fn set_busy(&self, busy: bool, label: Option<&str>, cancel: Option<CancelToken>) {
         self.busy.set(busy);
+        self.dialog.set_can_close(!busy);
+        (self.on_busy_changed)(busy);
         *self.cancel.borrow_mut() = cancel;
         self.progress_revealer.set_reveal_child(busy);
         self.cancel_btn.set_visible(self.cancel.borrow().is_some());
@@ -476,22 +482,29 @@ impl SetupWizard {
         self.stack.set_visible_child_name(state.page_name());
 
         self.start_backup_btn.set_sensitive(!busy);
-        self.choose_113_btn.set_sensitive(!busy);
+        self.choose_supported_btn.set_sensitive(!busy);
         self.custom_only_btn.set_sensitive(!busy);
         self.load_releases_btn.set_sensitive(!busy);
 
         match &state {
             SetupState::BackupAndExtract => {}
-            SetupState::Non113Choice { backup, warning, supported_versions, .. } => {
+            SetupState::UnsupportedStockFirmware { backup, warning, supported_versions, .. } => {
                 let short_sha = &backup.sha256[..12.min(backup.sha256.len())];
                 let sub = format!("{} (SHA-256 {short_sha}…)", backup.path.display());
-                self.non113_backup_row.set_subtitle(&glib::markup_escape_text(&sub));
+                self.unsupported_backup_row.set_subtitle(&glib::markup_escape_text(&sub));
                 let full_warn = if supported_versions.is_empty() {
                     warning.clone()
                 } else {
                     format!("{warning}\nSupported stock versions: {}", supported_versions.join(", "))
                 };
-                self.non113_warning_label.set_label(&full_warn);
+                self.unsupported_warning_label.set_label(&full_warn);
+                if !supported_versions.is_empty() {
+                    let versions = supported_versions.join(", ");
+                    let row_sub = format!(
+                        "Pick a supported vendor firmware update file ({versions}) or Stock Backup to populate stock assets"
+                    );
+                    self.choose_supported_row.set_subtitle(&glib::markup_escape_text(&row_sub));
+                }
             }
             SetupState::ReadyToFlash { backup, library_dir, library_summary, budget } => {
                 let short_sha = &backup.sha256[..12.min(backup.sha256.len())];
@@ -536,7 +549,7 @@ impl SetupWizard {
         choose_backup_btn: &gtk4::Button,
         choose_lib_btn: &gtk4::Button,
         start_backup_btn: &gtk4::Button,
-        choose_113_btn: &gtk4::Button,
+        choose_supported_btn: &gtk4::Button,
         custom_only_btn: &gtk4::Button,
         load_releases_btn: &gtk4::Button,
         flash_release_btn: &gtk4::Button,
@@ -605,26 +618,37 @@ impl SetupWizard {
                 return;
             }
             let library_dir = wiz.library_dir.borrow().clone();
+            if library_dir.join(MANIFEST_FILE).exists() {
+                wiz.show_warning(
+                    "Asset Library Already Exists",
+                    &format!(
+                        "An Asset Library already exists at {}.\nChoose a new folder so existing custom slots and \
+                         settings are not overwritten.",
+                        library_dir.display()
+                    ),
+                );
+                return;
+            }
             let cancel = CancelToken::new();
             wiz.set_busy(true, Some("Taking verified Stock Backup and extracting assets…"), Some(cancel.clone()));
             worker::spawn_guided_backup_and_extract(wiz.tx.clone(), backup_path, library_dir, cancel);
         });
 
         let wiz = Rc::clone(self);
-        choose_113_btn.connect_clicked(move |_| {
+        choose_supported_btn.connect_clicked(move |_| {
             if wiz.busy.get() {
                 return;
             }
-            let SetupState::Non113Choice { library_dir, .. } = wiz.state.borrow().clone() else {
+            let SetupState::UnsupportedStockFirmware { library_dir, .. } = wiz.state.borrow().clone() else {
                 return;
             };
-            let dialog = gtk4::FileDialog::builder().title("Choose Vendor 1.13 Firmware File").build();
+            let dialog = gtk4::FileDialog::builder().title("Choose Supported Stock Firmware File").build();
             let wiz2 = Rc::clone(&wiz);
             dialog.open(Some(&wiz.window), gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res
                     && let Some(path) = file.path()
                 {
-                    wiz2.set_busy(true, Some("Extracting stock assets from 1.13 file…"), None);
+                    wiz2.set_busy(true, Some("Extracting stock assets from firmware file…"), None);
                     worker::spawn_guided_extract_file(wiz2.tx.clone(), library_dir.clone(), path);
                 }
             });
@@ -635,7 +659,7 @@ impl SetupWizard {
             if wiz.busy.get() {
                 return;
             }
-            let SetupState::Non113Choice { library_dir, .. } = wiz.state.borrow().clone() else {
+            let SetupState::UnsupportedStockFirmware { library_dir, .. } = wiz.state.borrow().clone() else {
                 return;
             };
             wiz.set_busy(true, Some("Initializing custom-only Asset Library…"), None);

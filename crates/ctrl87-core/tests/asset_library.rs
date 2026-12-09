@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ctrl87_core::api::{CancelToken, NoProgress};
 use ctrl87_core::asset_library::{
     AssetLibrary, ExtractResult, ExtractionStatus, KEY_LABELS_FILE, LIGHTING_TABLES_FILE, LibrarySource, MANIFEST_FILE,
-    backup_and_extract_from_device,
+    backup_and_extract_from_device, save_stock_backup,
 };
 use ctrl87_core::asset_partition::{
     AssetPartition, DisplaySlot, FLAG_MONO_GRADIENT, FLAG_REACTIVE_SPEED, KEY_LABELS_LEN, KeyLabelsData,
@@ -208,15 +208,9 @@ fn backup_and_extract_fw113_flash_end_to_end() {
     let registry = ExtractorRegistry::builtin();
     let cancel = CancelToken::new();
 
-    let report = backup_and_extract_from_device(
-        &mut loader,
-        &backup_path,
-        &lib_dir,
-        &registry,
-        &mut NoProgress,
-        &cancel,
-    )
-    .expect("backup and extract");
+    let report =
+        backup_and_extract_from_device(&mut loader, &backup_path, &lib_dir, &registry, &mut NoProgress, &cancel)
+            .expect("backup and extract");
 
     // 1. Untouched Stock Backup matches device flash byte-for-byte.
     assert_eq!(report.backup.size, FLASH_SIZE as usize);
@@ -341,15 +335,9 @@ fn non_113_dump_completes_backup_warns_and_allows_fallback_paths() {
     let registry = ExtractorRegistry::builtin();
     let cancel = CancelToken::new();
 
-    let report = backup_and_extract_from_device(
-        &mut loader,
-        &backup_path,
-        &lib_dir,
-        &registry,
-        &mut NoProgress,
-        &cancel,
-    )
-    .expect("backup must succeed even for non-1.13");
+    let report =
+        backup_and_extract_from_device(&mut loader, &backup_path, &lib_dir, &registry, &mut NoProgress, &cancel)
+            .expect("backup must succeed even for non-1.13");
 
     // Stock Backup is saved untouched.
     assert_eq!(std::fs::read(&backup_path).expect("read backup"), non_113_flash);
@@ -380,7 +368,9 @@ fn non_113_dump_completes_backup_warns_and_allows_fallback_paths() {
     let fw113_path = tmp.path().join("fw113.bin");
     std::fs::write(&fw113_path, synthetic_fw113_update()).expect("write 1.13 file");
     let status = custom_lib.populate_from_stock_file(&fw113_path, &registry).expect("populate from 1.13");
-    assert!(matches!(status, ExtractionStatus::Extracted { ref firmware_version, slot_count: 3, .. } if firmware_version == "1.13"));
+    assert!(
+        matches!(status, ExtractionStatus::Extracted { ref firmware_version, slot_count: 3, .. } if firmware_version == "1.13")
+    );
     assert!(custom_lib.load_lighting_tables().expect("load lighting").is_some());
     assert!(custom_lib.load_key_labels().expect("load labels").is_some());
     assert_eq!(custom_lib.manifest().slots.len(), 3);
@@ -448,7 +438,9 @@ fn registry_dispatches_to_custom_contributed_profile() {
         panic!("expected custom profile to match");
     };
 
-    assert!(matches!(status, ExtractionStatus::Extracted { ref profile_id, ref firmware_version, slot_count: 1, .. } if profile_id == "fw-1.20-mock" && firmware_version == "1.20"));
+    assert!(
+        matches!(status, ExtractionStatus::Extracted { ref profile_id, ref firmware_version, slot_count: 1, .. } if profile_id == "fw-1.20-mock" && firmware_version == "1.20")
+    );
     assert_eq!(library.manifest().slots[0].id, "stock-mock");
 }
 
@@ -477,4 +469,43 @@ fn open_rejects_path_traversal_in_manifest() {
 
     let err = AssetLibrary::open(tmp.path()).expect_err("path traversal must be rejected");
     assert!(err.to_string().contains("escapes"), "unexpected error: {err}");
+}
+
+#[test]
+fn save_stock_backup_refuses_to_overwrite_existing_file() {
+    let tmp = TempDir::new("backup-no-overwrite");
+    let backup_path = tmp.path().join("stock-backup.bin");
+    let original = vec![0xAAu8; FLASH_SIZE as usize];
+    let replacement = vec![0x55u8; FLASH_SIZE as usize];
+
+    save_stock_backup(&backup_path, &original).expect("initial backup should succeed");
+
+    let err = save_stock_backup(&backup_path, &replacement)
+        .expect_err("second backup to the same path must refuse to overwrite");
+    let msg = err.to_string().to_lowercase();
+    assert!(msg.contains("already exists"), "error should clearly state backup already exists: {err}");
+    assert_eq!(std::fs::read(&backup_path).expect("read original backup"), original);
+}
+
+#[test]
+fn backup_and_extract_from_device_refuses_to_overwrite_existing_backup() {
+    let tmp = TempDir::new("backup-extract-no-overwrite");
+    let backup_path = tmp.path().join("stock-backup.bin");
+    let library_dir = tmp.path().join("asset-library");
+    let original = vec![0xAAu8; FLASH_SIZE as usize];
+
+    save_stock_backup(&backup_path, &original).expect("initial backup should succeed");
+
+    let mut loader = MockLoader::new(synthetic_fw113_flash(false)).expect("mock loader");
+    let registry = ExtractorRegistry::builtin();
+    let mut progress = NoProgress;
+    let cancel = CancelToken::new();
+
+    let err =
+        backup_and_extract_from_device(&mut loader, &backup_path, &library_dir, &registry, &mut progress, &cancel)
+            .expect_err("must refuse to overwrite existing stock backup");
+    let msg = err.to_string().to_lowercase();
+    assert!(msg.contains("already exists"), "error should clearly state backup already exists: {err}");
+    assert_eq!(std::fs::read(&backup_path).expect("read original backup"), original);
+    assert!(!library_dir.exists(), "library directory must not be created when backup fails");
 }

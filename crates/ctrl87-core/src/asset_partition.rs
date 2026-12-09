@@ -355,10 +355,7 @@ impl DisplaySlot {
             return Err(AssetPartitionError::InvalidSlot { index, reason: "frame_order index out of range" });
         }
         if !self.delays_ms.is_empty() && self.delays_ms.len() != self.step_count() {
-            return Err(AssetPartitionError::InvalidSlot {
-                index,
-                reason: "delays_ms length must match step_count",
-            });
+            return Err(AssetPartitionError::InvalidSlot { index, reason: "delays_ms length must match step_count" });
         }
         Ok(())
     }
@@ -483,10 +480,7 @@ impl AssetPartition {
                 desc[20..24].fill(0);
             }
 
-            (
-                u32::try_from(table_off).expect("fits in u32"),
-                u32::try_from(table_len).expect("fits in u32"),
-            )
+            (u32::try_from(table_off).expect("fits in u32"), u32::try_from(table_len).expect("fits in u32"))
         };
 
         debug_assert_eq!(cursor, total_len);
@@ -524,10 +518,7 @@ impl AssetPartition {
         let expected_hdr_crc = u32_le(data, 60);
         let actual_hdr_crc = crc32fast::hash(&data[0..60]);
         if actual_hdr_crc != expected_hdr_crc {
-            return Err(AssetPartitionError::HeaderCrcMismatch {
-                expected: expected_hdr_crc,
-                actual: actual_hdr_crc,
-            });
+            return Err(AssetPartitionError::HeaderCrcMismatch { expected: expected_hdr_crc, actual: actual_hdr_crc });
         }
 
         let version = u16_le(data, 4);
@@ -560,20 +551,22 @@ impl AssetPartition {
             });
         }
 
-        let lighting_tables = match section_slice(data, total_len_u32, "lighting_tables", u32_le(data, 16), u32_le(data, 20))? {
-            Some(bytes) => Some(LightingTablesData::from_bytes(bytes)?),
-            None => None,
-        };
+        let lighting_tables =
+            match section_slice(data, total_len_u32, "lighting_tables", u32_le(data, 16), u32_le(data, 20))? {
+                Some(bytes) => Some(LightingTablesData::from_bytes(bytes)?),
+                None => None,
+            };
 
         let key_labels = match section_slice(data, total_len_u32, "key_labels", u32_le(data, 24), u32_le(data, 28))? {
             Some(bytes) => Some(KeyLabelsData::from_bytes(bytes)?),
             None => None,
         };
 
-        let display_slots = match section_slice(data, total_len_u32, "display_slots", u32_le(data, 32), u32_le(data, 36))? {
-            Some(table) => parse_display_slots(data, total_len_u32, table)?,
-            None => Vec::new(),
-        };
+        let display_slots =
+            match section_slice(data, total_len_u32, "display_slots", u32_le(data, 32), u32_le(data, 36))? {
+                Some(table) => parse_display_slots(data, total_len_u32, table)?,
+                None => Vec::new(),
+            };
 
         Ok(Self { lighting_tables, key_labels, display_slots })
     }
@@ -598,23 +591,14 @@ fn section_slice<'a>(
         return Ok(None);
     }
     let header_len_u32 = u32::try_from(HEADER_LEN).expect("64 fits in u32");
-    let end = offset.checked_add(len).ok_or(AssetPartitionError::InvalidSection {
-        section,
-        offset,
-        len,
-        total_len,
-    })?;
+    let end = offset.checked_add(len).ok_or(AssetPartitionError::InvalidSection { section, offset, len, total_len })?;
     if offset < header_len_u32 || len == 0 || end > total_len {
         return Err(AssetPartitionError::InvalidSection { section, offset, len, total_len });
     }
     Ok(Some(&data[offset as usize..end as usize]))
 }
 
-fn parse_display_slots(
-    data: &[u8],
-    total_len: u32,
-    table: &[u8],
-) -> Result<Vec<DisplaySlot>, AssetPartitionError> {
+fn parse_display_slots(data: &[u8], total_len: u32, table: &[u8]) -> Result<Vec<DisplaySlot>, AssetPartitionError> {
     if table.len() < SLOT_TABLE_HEADER_LEN {
         return Err(AssetPartitionError::InvalidSectionLength {
             section: "display_slots",
@@ -640,12 +624,7 @@ fn parse_display_slots(
     Ok(slots)
 }
 
-fn parse_one_slot(
-    data: &[u8],
-    total_len: u32,
-    index: usize,
-    desc: &[u8],
-) -> Result<DisplaySlot, AssetPartitionError> {
+fn parse_one_slot(data: &[u8], total_len: u32, index: usize, desc: &[u8]) -> Result<DisplaySlot, AssetPartitionError> {
     let header_len_u32 = u32::try_from(HEADER_LEN).expect("64 fits in u32");
     let encoding = SlotEncoding::from_u8(desc[0])
         .ok_or(AssetPartitionError::InvalidSlot { index, reason: "unknown pixel encoding" })?;
@@ -682,10 +661,7 @@ fn parse_one_slot(
 
     let frame_order = if order_len == 0 {
         if order_off != 0 {
-            return Err(AssetPartitionError::InvalidSlot {
-                index,
-                reason: "order_off must be 0 when order_len is 0",
-            });
+            return Err(AssetPartitionError::InvalidSlot { index, reason: "order_off must be 0 when order_len is 0" });
         }
         Vec::new()
     } else {
@@ -700,10 +676,7 @@ fn parse_one_slot(
         for chunk in data[order_off as usize..order_end as usize].chunks_exact(2) {
             let idx = u16::from_le_bytes([chunk[0], chunk[1]]);
             if idx >= frame_count {
-                return Err(AssetPartitionError::InvalidSlot {
-                    index,
-                    reason: "frame_order index out of range",
-                });
+                return Err(AssetPartitionError::InvalidSlot { index, reason: "frame_order index out of range" });
             }
             order.push(idx);
         }
@@ -852,9 +825,7 @@ mod tests {
         let report = flashmap::boot_report(&flash);
         assert_eq!(report.boots, Some(Bank::A));
         assert!(matches!(report.banks.unwrap()[1].image, Err(abin::AbinError::BadMagic)));
-        assert!(flash[LOADER_EXIT_SECTOR.start as usize..LOADER_EXIT_SECTOR.end as usize]
-            .iter()
-            .all(|&b| b == 0xFF));
+        assert!(flash[LOADER_EXIT_SECTOR.start as usize..LOADER_EXIT_SECTOR.end as usize].iter().all(|&b| b == 0xFF));
     }
 
     #[test]
@@ -877,15 +848,25 @@ mod tests {
     }
 
     #[test]
+    fn parse_rejects_header_claiming_total_len_over_max_size() {
+        let mut buf = AssetPartition::default().pack().unwrap();
+        let claimed_len = MAX_SIZE + 1;
+        buf[8..12].copy_from_slice(&u32::try_from(claimed_len).unwrap().to_le_bytes());
+        let hcrc = crc32fast::hash(&buf[..60]);
+        buf[60..64].copy_from_slice(&hcrc.to_le_bytes());
+
+        let err = AssetPartition::parse(&buf).expect_err("header claiming > 468 KiB must be rejected");
+        assert_eq!(err, AssetPartitionError::TooLarge { len: claimed_len, max: MAX_SIZE });
+        assert!(err.to_string().contains("468 KiB"), "unexpected error message: {err}");
+    }
+
+    #[test]
     fn rejects_truncated_bad_magic_bad_version_and_bad_crcs() {
         let valid = sample_partition().pack().unwrap();
 
         // Truncated header & truncated payload.
         assert!(matches!(AssetPartition::parse(&valid[..16]), Err(AssetPartitionError::TooShort { .. })));
-        assert!(matches!(
-            AssetPartition::parse(&valid[..valid.len() - 1]),
-            Err(AssetPartitionError::TooShort { .. })
-        ));
+        assert!(matches!(AssetPartition::parse(&valid[..valid.len() - 1]), Err(AssetPartitionError::TooShort { .. })));
 
         // Bad magic (e.g. erased 0xFF or ABIN).
         let erased = vec![0xFFu8; HEADER_LEN];
@@ -906,10 +887,7 @@ mod tests {
         // Corrupted payload CRC.
         let mut bad_payload = valid.clone();
         bad_payload[HEADER_LEN] ^= 0x80;
-        assert!(matches!(
-            AssetPartition::parse(&bad_payload),
-            Err(AssetPartitionError::PayloadCrcMismatch { .. })
-        ));
+        assert!(matches!(AssetPartition::parse(&bad_payload), Err(AssetPartitionError::PayloadCrcMismatch { .. })));
     }
 
     #[test]

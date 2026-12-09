@@ -10,7 +10,10 @@ use std::ops::Range;
 
 use crate::abin;
 use crate::api::{CancelToken, Phase, Progress, Transport};
-use crate::flashmap::{self, BANK_A, BANK_A_IMAGE, BANK_B, BOOT_AREA, Bank, BootReport, FLASH_SIZE, RESTORE, SECTOR};
+use crate::asset_partition::AssetPartition;
+use crate::flashmap::{
+    self, ASSET_PARTITION, BANK_A, BANK_A_IMAGE, BANK_B, BOOT_AREA, Bank, BootReport, FLASH_SIZE, RESTORE, SECTOR,
+};
 use crate::{Error, Result};
 
 /// `bin_boot_ver` for vendor firmware installed in bank B: what the vendor's own update path gave it on the CTRL87, so
@@ -72,6 +75,57 @@ pub fn plan_vendor_bank_b(current: &[u8], update_file: &[u8]) -> Result<WritePla
     Ok(plan)
 }
 
+/// Writes a validated `C87A` v1 **Asset Partition** into Bank B (`0x78000`–`0xED000`).
+///
+/// Refuses packs larger than 468 KiB (`0x75000` bytes) or with invalid headers/CRCs, never writes outside
+/// `0x78000`–`0xED000` (leaving `0xED000`–`0xEE000` untouched), and confirms via bootloader simulation that
+/// Bank A remains the boot bank.
+pub fn plan_asset_partition(current: &[u8], pack: &[u8]) -> Result<WritePlan> {
+    validate_asset_partition_pack(pack)?;
+    let plan = plan_image(current, pack, ASSET_PARTITION.start)?;
+    debug_assert!(plan.runs.iter().all(|r| r.start >= ASSET_PARTITION.start && r.end <= ASSET_PARTITION.end));
+    if plan.boot.boots != Some(Bank::A) {
+        return Err(Error::WouldNotBoot(
+            "bank A must hold a valid bootable image before writing the Asset Partition to bank B".into(),
+        ));
+    }
+    Ok(plan)
+}
+
+/// Writes a Ctrl87 (or any ABIN) image into Bank A and a validated `C87A` v1 **Asset Partition** into Bank B
+/// (`0x78000`–`0xED000`) in one loader session.
+///
+/// Keeps Bank A's RMK storage (`0x6E000`–`0x78000`) and the loader exit sector (`0xED000`–`0xEE000`) untouched,
+/// and confirms via bootloader simulation that Bank A boots.
+pub fn plan_bank_a_and_assets(current: &[u8], image: &[u8], pack: &[u8]) -> Result<WritePlan> {
+    check_flash_len(current)?;
+    let header = abin::parse(image)?;
+    flashmap::check_fits(&header, &BANK_A_IMAGE, "bank A")?;
+    validate_asset_partition_pack(pack)?;
+
+    let mut after = current.to_vec();
+    let region_a = stage_image(&mut after, &image[..header.image_len()], BANK_A.start)?;
+    let region_b = stage_image(&mut after, pack, ASSET_PARTITION.start)?;
+    let plan = finish_regions(current, after, &[region_a, region_b])?;
+    debug_assert!(plan.runs.iter().all(|r| {
+        (r.start >= BANK_A_IMAGE.start && r.end <= BANK_A_IMAGE.end)
+            || (r.start >= ASSET_PARTITION.start && r.end <= ASSET_PARTITION.end)
+    }));
+    if plan.boot.boots != Some(Bank::A) {
+        return Err(Error::WouldNotBoot("bank A would not be the bank that boots after this write".into()));
+    }
+    Ok(plan)
+}
+
+fn validate_asset_partition_pack(pack: &[u8]) -> Result<()> {
+    let capacity = ASSET_PARTITION.end - ASSET_PARTITION.start;
+    if pack.len() > capacity as usize {
+        return Err(Error::DoesNotFit { region: "asset partition", len: pack.len(), capacity });
+    }
+    AssetPartition::parse(pack)?;
+    Ok(())
+}
+
 /// Restores a full flash backup, except the boot area, which is never written.
 pub fn plan_restore(current: &[u8], backup: &[u8]) -> Result<WritePlan> {
     check_flash_len(current)?;
@@ -91,20 +145,33 @@ pub fn boot_area_differs(current: &[u8], backup: &[u8]) -> bool {
 /// `image` at `offset`, the rest of its last sector erased.
 fn plan_image(current: &[u8], image: &[u8], offset: u32) -> Result<WritePlan> {
     check_flash_len(current)?;
+    let mut after = current.to_vec();
+    let region = stage_image(&mut after, image, offset)?;
+    finish_regions(current, after, &[region])
+}
+
+fn stage_image(after: &mut [u8], image: &[u8], offset: u32) -> Result<Range<u32>> {
     let len =
         u32::try_from(image.len()).map_err(|_| Error::OutOfFlash { range: offset..u32::MAX, size: FLASH_SIZE })?;
     let region = flashmap::sector_align(&(offset..offset + len));
-    let mut after = current.to_vec();
+    flashmap::check_writable(&region, FLASH_SIZE)?;
     let at = offset as usize;
     after[at..at + image.len()].copy_from_slice(image);
     after[at + image.len()..region.end as usize].fill(0xFF);
-    finish(current, after, region)
+    Ok(region)
 }
 
 fn finish(current: &[u8], after: Vec<u8>, region: Range<u32>) -> Result<WritePlan> {
-    flashmap::check_writable(&region, FLASH_SIZE)?;
-    let span = region.start as usize..region.end as usize;
-    let runs = flashmap::differing_sectors(region.start, &current[span.clone()], &after[span]);
+    finish_regions(current, after, &[region])
+}
+
+fn finish_regions(current: &[u8], after: Vec<u8>, regions: &[Range<u32>]) -> Result<WritePlan> {
+    let mut runs = Vec::new();
+    for region in regions {
+        flashmap::check_writable(region, FLASH_SIZE)?;
+        let span = region.start as usize..region.end as usize;
+        runs.extend(flashmap::differing_sectors(region.start, &current[span.clone()], &after[span]));
+    }
     let boot = flashmap::boot_report(&after);
     if boot.boots.is_none() {
         return Err(Error::WouldNotBoot("no bank would hold a valid image".into()));
@@ -281,5 +348,138 @@ mod tests {
         cancel.cancel();
         assert!(matches!(execute(&mut dev, &plan, &mut NoProgress, &cancel), Err(Error::Cancelled)));
         assert!(dev.downloads().is_empty());
+    }
+
+    #[test]
+    fn asset_partition_writes_only_changed_sectors_and_keeps_bank_a_booting() {
+        use crate::asset_partition::{AssetPartition, DisplaySlot, SlotEncoding};
+        use crate::flashmap::{ASSET_PARTITION, LOADER_EXIT_SECTOR};
+
+        let mut current = flash_with(Some(&synthetic(0x4000, 2)), Some(&synthetic(0x5000, 1)));
+        // Put sentinel bytes in Bank A storage and loader exit sector to verify they are untouched.
+        current[0x70000..0x70010].copy_from_slice(&[0x42; 16]);
+        current[LOADER_EXIT_SECTOR.start as usize..LOADER_EXIT_SECTOR.end as usize].fill(0xFF);
+
+        let partition = AssetPartition {
+            lighting_tables: None,
+            key_labels: None,
+            display_slots: vec![DisplaySlot {
+                encoding: SlotEncoding::Rgb565,
+                flags: 0,
+                frame_count: 1,
+                default_delay_ms: 0,
+                frame_data: vec![0xAB; 384],
+                frame_order: Vec::new(),
+                delays_ms: Vec::new(),
+            }],
+        };
+        let pack = partition.pack().unwrap();
+        let plan = plan_asset_partition(&current, &pack).unwrap();
+
+        assert_eq!(plan.boot.boots, Some(Bank::A));
+        assert!(!plan.is_empty());
+        assert!(plan.runs.iter().all(|r| r.start >= ASSET_PARTITION.start && r.end <= ASSET_PARTITION.end));
+
+        let dev = run(current.clone(), &plan);
+        // Re-planning against the already-flashed device produces an empty plan.
+        let second = plan_asset_partition(dev.flash(), &pack).unwrap();
+        assert!(second.is_empty());
+        // Bank A storage and loader exit sector are untouched.
+        assert_eq!(dev.flash()[0x70000..0x70010], [0x42; 16]);
+        assert!(
+            dev.flash()[LOADER_EXIT_SECTOR.start as usize..LOADER_EXIT_SECTOR.end as usize].iter().all(|&b| b == 0xFF)
+        );
+        // The flashed Asset Partition parses back identically.
+        let parsed =
+            AssetPartition::parse(&dev.flash()[ASSET_PARTITION.start as usize..ASSET_PARTITION.end as usize]).unwrap();
+        assert_eq!(parsed, partition);
+    }
+
+    #[test]
+    fn asset_partition_rejects_oversized_invalid_and_unbootable_bank_a() {
+        use crate::asset_partition::{AssetPartition, MAX_SIZE};
+        use crate::flashmap::{ASSET_PARTITION, LOADER_EXIT_SECTOR};
+
+        let valid_pack = AssetPartition::default().pack().unwrap();
+        let bootable = flash_with(Some(&synthetic(0x2000, 1)), Some(&synthetic(0x2000, 1)));
+
+        // Over-budget (>468 KiB) is refused.
+        let mut oversized = valid_pack.clone();
+        oversized.resize(MAX_SIZE + 1, 0xFF);
+        assert!(matches!(
+            plan_asset_partition(&bootable, &oversized),
+            Err(Error::DoesNotFit { region: "asset partition", len, capacity })
+                if len == MAX_SIZE + 1 && capacity == (ASSET_PARTITION.end - ASSET_PARTITION.start)
+        ));
+
+        // Exactly 468 KiB (padded with 0xFF) is accepted and never touches 0xED000..0xEE000.
+        let mut full_budget = valid_pack.clone();
+        full_budget.resize(MAX_SIZE, 0xFF);
+        let plan = plan_asset_partition(&bootable, &full_budget).unwrap();
+        assert!(plan.runs.iter().all(|r| r.start >= ASSET_PARTITION.start && r.end <= ASSET_PARTITION.end));
+        assert!(plan.runs.iter().all(|r| r.end <= LOADER_EXIT_SECTOR.start));
+
+        // Invalid / corrupt pack is refused.
+        assert!(matches!(plan_asset_partition(&bootable, b"NOT_C87A_DATA"), Err(Error::AssetPartition(_))));
+        let mut bad_crc = valid_pack.clone();
+        bad_crc[60] ^= 0xFF;
+        assert!(matches!(plan_asset_partition(&bootable, &bad_crc), Err(Error::AssetPartition(_))));
+
+        // Unbootable Bank A (empty Bank A, even if Bank B currently holds valid firmware) is refused.
+        let bank_a_empty = flash_with(None, Some(&synthetic(0x2000, 1)));
+        assert!(matches!(plan_asset_partition(&bank_a_empty, &valid_pack), Err(Error::WouldNotBoot(_))));
+
+        // Invalid BENV is refused.
+        let mut bad_benv = bootable.clone();
+        bad_benv[0x1000..0x1004].copy_from_slice(b"NOPE");
+        assert!(matches!(plan_asset_partition(&bad_benv, &valid_pack), Err(Error::WouldNotBoot(_))));
+    }
+
+    #[test]
+    fn combined_bank_a_and_assets_flashes_both_regions_in_one_plan() {
+        use crate::asset_partition::{AssetPartition, DisplaySlot, SlotEncoding};
+        use crate::flashmap::{ASSET_PARTITION, BANK_A_IMAGE, LOADER_EXIT_SECTOR};
+
+        // Start with Bank A empty and Bank B holding vendor firmware with high boot_ver.
+        // Combined flash installs both Bank A firmware and Bank B Asset Partition in one plan.
+        let mut current = flash_with(None, Some(&synthetic(0x5000, 99)));
+        current[0x70000..0x70010].copy_from_slice(&[0x77; 16]); // Bank A RMK storage
+        current[LOADER_EXIT_SECTOR.start as usize..LOADER_EXIT_SECTOR.end as usize].fill(0xFF);
+
+        let firmware = synthetic(0x4000, 1);
+        let partition = AssetPartition {
+            lighting_tables: None,
+            key_labels: None,
+            display_slots: vec![DisplaySlot {
+                encoding: SlotEncoding::Mono,
+                flags: 0,
+                frame_count: 1,
+                default_delay_ms: 0,
+                frame_data: vec![0x55; 24],
+                frame_order: Vec::new(),
+                delays_ms: Vec::new(),
+            }],
+        };
+        let pack = partition.pack().unwrap();
+
+        let plan = plan_bank_a_and_assets(&current, &firmware, &pack).unwrap();
+        assert_eq!(plan.boot.boots, Some(Bank::A));
+        // Every run must be strictly inside BANK_A_IMAGE or ASSET_PARTITION.
+        for run in &plan.runs {
+            let in_a = run.start >= BANK_A_IMAGE.start && run.end <= BANK_A_IMAGE.end;
+            let in_b = run.start >= ASSET_PARTITION.start && run.end <= ASSET_PARTITION.end;
+            assert!(in_a || in_b, "unexpected run {run:#x?}");
+        }
+        assert!(plan.runs.iter().any(|r| r.start == BANK_A_IMAGE.start));
+        assert!(plan.runs.iter().any(|r| r.start == ASSET_PARTITION.start));
+
+        let dev = run(current, &plan);
+        assert_eq!(dev.flash()[0x70000..0x70010], [0x77; 16]);
+        assert!(
+            dev.flash()[LOADER_EXIT_SECTOR.start as usize..LOADER_EXIT_SECTOR.end as usize].iter().all(|&b| b == 0xFF)
+        );
+        let parsed =
+            AssetPartition::parse(&dev.flash()[ASSET_PARTITION.start as usize..ASSET_PARTITION.end as usize]).unwrap();
+        assert_eq!(parsed, partition);
     }
 }

@@ -7,8 +7,10 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use ctrl87_core::abin::{self, Header};
 use ctrl87_core::api::{CancelToken, KeyboardProfile, Phase, Progress};
+use ctrl87_core::asset_library::{AssetLibrary, BudgetSummary};
+use ctrl87_core::asset_partition::{self, AssetPartition, SlotEncoding};
 use ctrl87_core::assets::{Fw113Source, display, lighting};
-use ctrl87_core::flashmap::{self, BANK_A_IMAGE, BANK_B, Bank, FLASH_SIZE};
+use ctrl87_core::flashmap::{self, ASSET_PARTITION, BANK_A_IMAGE, BANK_B, Bank, FLASH_SIZE, LOADER_EXIT_SECTOR};
 use ctrl87_core::profile::Ctrl87;
 use ctrl87_core::releases::{self, DEFAULT_REPO, GitHubReleases, ReleaseSource};
 use ctrl87_core::stage::{self, BootxZip, Cache, Container, NationalChipDownload, StageSource};
@@ -62,8 +64,9 @@ enum Command {
     },
     /// Flash a firmware image (a local ABIN `.bin` or a GitHub release via `--release`) into bank A.
     ///
-    /// Only the sectors that change are written; RMK's storage (keymap, settings) and bank B are kept. The whole flash
-    /// is saved first (--backup-to).
+    /// Only the sectors that change are written; RMK's storage (keymap, settings) and bank B are kept unless
+    /// `--assets` is also given to flash a Bank B Asset Partition in the same loader session. The whole flash is
+    /// saved first (--backup-to).
     Flash {
         /// Local ABIN image file (omit when using `--release`).
         #[arg(required_unless_present = "release", conflicts_with = "release")]
@@ -74,6 +77,27 @@ enum Command {
         /// GitHub repository (`owner/repo`) used with `--release`.
         #[arg(long, default_value = DEFAULT_REPO)]
         repo: String,
+        /// Also flash a Bank B Asset Partition (Asset Library directory or pre-packed `.bin`) in the same session.
+        #[arg(long, value_name = "DIR_OR_BIN")]
+        assets: Option<PathBuf>,
+        #[command(flatten)]
+        write: WriteArgs,
+    },
+    /// Pack a local Asset Library directory into a binary Bank B Asset Partition (`.bin`).
+    Pack {
+        /// Path to the local Asset Library directory (containing `manifest.json`).
+        library: PathBuf,
+        /// Output path for the packed Asset Partition binary.
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Flash a Bank B Asset Partition (from an Asset Library directory or a pre-packed `.bin` file).
+    ///
+    /// Only changed 4 KiB sectors within 0x78000-0xED000 are written; Bank A and the loader exit sector (0xED000)
+    /// are never touched. The whole flash is saved first (--backup-to).
+    FlashAssets {
+        /// Path to an Asset Library directory or a pre-packed Asset Partition `.bin` file.
+        source: PathBuf,
         #[command(flatten)]
         write: WriteArgs,
     },
@@ -88,7 +112,9 @@ enum Command {
     },
     /// Install vendor firmware (the vendor's update file, e.g. `0113.bin`) into bank B.
     ///
-    /// Ctrl87 firmware reads its lighting tables and display images from vendor 1.13 in bank B. Bank A keeps booting.
+    /// WARNING: this overwrites any Bank B Asset Partition (0x78000-0xED000). Modern Ctrl87 firmware reads
+    /// lighting tables, key labels, and display animations from a Bank B Asset Partition instead (`flash-assets`).
+    /// Bank A keeps booting.
     InstallVendor {
         /// The vendor's ABIN update file.
         update_file: PathBuf,
@@ -136,9 +162,116 @@ struct WriteArgs {
     stage: StageArgs,
 }
 
+/// Per-slot budget entry for CLI reporting.
+struct PackSlotSummary {
+    label: String,
+    enabled: bool,
+    encoding: SlotEncoding,
+    frame_count: u16,
+    packed_bytes: usize,
+}
+
+/// Budget and contents summary for a Bank B Asset Partition.
+struct PackSummary {
+    total_bytes: usize,
+    max_bytes: usize,
+    has_lighting_tables: bool,
+    has_key_labels: bool,
+    enabled_slots: usize,
+    slots: Vec<PackSlotSummary>,
+}
+
+impl PackSummary {
+    fn from_library(budget: &BudgetSummary) -> Self {
+        let slots = budget
+            .slots
+            .iter()
+            .map(|s| PackSlotSummary {
+                label: s.id.clone(),
+                enabled: s.enabled,
+                encoding: s.encoding,
+                frame_count: s.frame_count,
+                packed_bytes: s.packed_bytes,
+            })
+            .collect();
+        Self {
+            total_bytes: budget.total_bytes,
+            max_bytes: budget.max_bytes,
+            has_lighting_tables: budget.lighting_tables_bytes > 0,
+            has_key_labels: budget.key_labels_bytes > 0,
+            enabled_slots: budget.enabled_slot_count,
+            slots,
+        }
+    }
+
+    fn from_partition(partition: &AssetPartition, total_bytes: usize) -> Self {
+        let slots = partition
+            .display_slots
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| PackSlotSummary {
+                label: format!("slot-{i}"),
+                enabled: true,
+                encoding: slot.encoding,
+                frame_count: slot.frame_count,
+                packed_bytes: slot.packed_bytes(),
+            })
+            .collect();
+        Self {
+            total_bytes,
+            max_bytes: asset_partition::MAX_SIZE,
+            has_lighting_tables: partition.lighting_tables.is_some(),
+            has_key_labels: partition.key_labels.is_some(),
+            enabled_slots: partition.display_slots.len(),
+            slots,
+        }
+    }
+
+    fn format(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        #[allow(clippy::cast_precision_loss)]
+        let used_kib = self.total_bytes as f64 / 1024.0;
+        #[allow(clippy::cast_precision_loss)]
+        let max_kib = self.max_bytes as f64 / 1024.0;
+        #[allow(clippy::cast_precision_loss)]
+        let pct = (self.total_bytes as f64 / self.max_bytes as f64) * 100.0;
+        let _ = writeln!(
+            out,
+            "Asset Partition budget: {} / {} bytes ({used_kib:.1} / {max_kib:.0} KiB, {pct:.1}%)",
+            self.total_bytes, self.max_bytes
+        );
+        let _ = writeln!(
+            out,
+            "  lighting tables: {}, key labels: {}, display slots: {} enabled ({} total)",
+            if self.has_lighting_tables { "yes" } else { "no" },
+            if self.has_key_labels { "yes" } else { "no" },
+            self.enabled_slots,
+            self.slots.len(),
+        );
+        for slot in &self.slots {
+            let enc = match slot.encoding {
+                SlotEncoding::Mono => "Mono",
+                SlotEncoding::Rgb565 => "Rgb565",
+                SlotEncoding::Rgb888 => "Rgb888",
+            };
+            let state = if slot.enabled { "" } else { " [disabled]" };
+            let _ = writeln!(
+                out,
+                "  - {:<24} {:<6} {:>3} frame(s)  {:>6} bytes{state}",
+                slot.label, enc, slot.frame_count, slot.packed_bytes
+            );
+        }
+        out
+    }
+}
+
 /// What a write command writes.
 enum Target {
     BankA(Vec<u8>),
+    AssetPartition { pack: Vec<u8>, summary: PackSummary },
+    BankAAndAssets { image: Vec<u8>, pack: Vec<u8>, summary: PackSummary },
     VendorBankB(Vec<u8>),
     Restore(Vec<u8>),
 }
@@ -147,8 +280,17 @@ impl Target {
     fn plan(&self, current: &[u8]) -> ctrl87_core::Result<WritePlan> {
         match self {
             Self::BankA(image) => write::plan_bank_a(current, image),
+            Self::AssetPartition { pack, .. } => write::plan_asset_partition(current, pack),
+            Self::BankAAndAssets { image, pack, .. } => write::plan_bank_a_and_assets(current, image, pack),
             Self::VendorBankB(file) => write::plan_vendor_bank_b(current, file),
             Self::Restore(backup) => write::plan_restore(current, backup),
+        }
+    }
+
+    fn pack_summary(&self) -> Option<&PackSummary> {
+        match self {
+            Self::AssetPartition { summary, .. } | Self::BankAAndAssets { summary, .. } => Some(summary),
+            Self::BankA(_) | Self::VendorBankB(_) | Self::Restore(_) => None,
         }
     }
 }
@@ -182,14 +324,23 @@ fn main() -> ExitCode {
         Command::EnterLoader => enter_loader(),
         Command::LeaveLoader { stage } => leave_loader(&stage),
         Command::Dump { output, force, stage } => dump(&output, force, &stage),
-        Command::Flash { image, release, repo, write } => {
-            let data = match (image, release) {
+        Command::Flash { image, release, repo, assets, write } => {
+            let fw = match (image, release) {
                 (Some(path), None) => read_abin(&path),
                 (None, Some(tag)) => download_release(&repo, &tag),
                 _ => unreachable!("clap enforces exactly one of image or --release"),
             };
-            data.and_then(|d| write_cmd(&Target::BankA(d), &write))
+            fw.and_then(|image| match assets {
+                Some(src) => {
+                    let (pack, summary) = load_asset_pack(&src)?;
+                    write_cmd(&Target::BankAAndAssets { image, pack, summary }, &write)
+                }
+                None => write_cmd(&Target::BankA(image), &write),
+            })
         }
+        Command::Pack { library, output } => pack_cmd(&library, &output),
+        Command::FlashAssets { source, write } => load_asset_pack(&source)
+            .and_then(|(pack, summary)| write_cmd(&Target::AssetPartition { pack, summary }, &write)),
         Command::Releases { repo, include_prereleases } => list_releases(&repo, include_prereleases),
         Command::InstallVendor { update_file, write } => {
             read_abin(&update_file).and_then(|d| write_cmd(&Target::VendorBankB(d), &write))
@@ -280,6 +431,44 @@ fn read_dump(path: &Path) -> CliResult<Vec<u8>> {
     Ok(data)
 }
 
+/// Loads and validates a Bank B Asset Partition from either an Asset Library directory or a pre-packed `.bin` file.
+fn load_asset_pack(source: &Path) -> CliResult<(Vec<u8>, PackSummary)> {
+    if source.is_dir() {
+        let lib = AssetLibrary::open(source)?;
+        let budget = lib.budget();
+        let pack = lib.to_asset_partition()?.pack()?;
+        return Ok((pack, PackSummary::from_library(&budget)));
+    }
+    let data = read_file(source)?;
+    if data.len() > asset_partition::MAX_SIZE {
+        return Err(ctrl87_core::Error::DoesNotFit {
+            region: "asset partition",
+            len: data.len(),
+            capacity: ASSET_PARTITION.end - ASSET_PARTITION.start,
+        }
+        .into());
+    }
+    let partition = AssetPartition::parse(&data).map_err(|e| format!("{}: {e}", source.display()))?;
+    let summary = PackSummary::from_partition(&partition, data.len());
+    Ok((data, summary))
+}
+
+fn pack_cmd(library: &Path, output: &Path) -> CliResult {
+    let lib = AssetLibrary::open(library)?;
+    let budget = lib.budget();
+    let summary = PackSummary::from_library(&budget);
+    print!("{}", summary.format());
+    let pack = lib.to_asset_partition()?.pack()?;
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    std::fs::write(output, &pack).map_err(|e| format!("{}: {e}", output.display()))?;
+    println!("wrote {} ({} bytes, SHA-256 {})", output.display(), pack.len(), stage::sha256_hex(&pack));
+    Ok(())
+}
+
 fn write_cmd(target: &Target, args: &WriteArgs) -> CliResult {
     let backup = args.backup_to.clone().unwrap_or_else(|| {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -310,7 +499,15 @@ fn write_cmd(target: &Target, args: &WriteArgs) -> CliResult {
         println!("the keyboard already holds this; nothing written");
         return Ok(());
     }
+    if let Some(summary) = target.pack_summary() {
+        print!("{}", summary.format());
+    }
     describe(&plan);
+    if matches!(target, Target::VendorBankB(_)) {
+        println!(
+            "warning: installing vendor firmware in bank B overwrites any Bank B Asset Partition (0x78000-0xED000)"
+        );
+    }
     if let Target::Restore(b) = target
         && write::boot_area_differs(&current, b)
     {
@@ -357,6 +554,8 @@ fn region_name(offset: u32) -> &'static str {
     [
         (BANK_A_STORAGE, "bank A, Ctrl87 firmware storage"),
         (BANK_A, "bank A"),
+        (ASSET_PARTITION, "Asset Partition"),
+        (LOADER_EXIT_SECTOR, "Loader exit scratch"),
         (BANK_B, "bank B"),
         (KV_STORE, "vendor key-value store (BLE pairing)"),
         (SETTINGS, "vendor settings"),
@@ -530,4 +729,111 @@ fn extract(source: &Path, out: &Path, scale: u32, write_gif: bool, list: bool) -
         out.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("ctrl87-cli-test-{prefix}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn region_name_maps_asset_partition_and_loader_exit_sector() {
+        assert_eq!(region_name(0x02000), "bank A");
+        assert_eq!(region_name(0x70000), "bank A, Ctrl87 firmware storage");
+        assert_eq!(region_name(0x78000), "Asset Partition");
+        assert_eq!(region_name(0xEC000), "Asset Partition");
+        assert_eq!(region_name(0xED000), "Loader exit scratch");
+        assert_eq!(region_name(0xEE000), "vendor key-value store (BLE pairing)");
+    }
+
+    #[test]
+    fn cli_parses_pack_flash_assets_and_combined_flash() {
+        let cli = Cli::try_parse_from(["ctrl87", "pack", "my-lib", "-o", "out.bin"]).expect("parse pack");
+        assert!(matches!(
+            cli.command,
+            Command::Pack { library, output } if library == Path::new("my-lib") && output == Path::new("out.bin")
+        ));
+
+        let cli = Cli::try_parse_from(["ctrl87", "flash-assets", "out.bin", "--yes"]).expect("parse flash-assets");
+        assert!(matches!(
+            cli.command,
+            Command::FlashAssets { source, write } if source == Path::new("out.bin") && write.yes
+        ));
+
+        let cli =
+            Cli::try_parse_from(["ctrl87", "flash", "fw.bin", "--assets", "my-lib"]).expect("parse flash --assets");
+        assert!(matches!(
+            cli.command,
+            Command::Flash { image: Some(img), release: None, assets: Some(assets), .. }
+                if img == Path::new("fw.bin") && assets == Path::new("my-lib")
+        ));
+
+        let cli = Cli::try_parse_from(["ctrl87", "flash", "--release", "latest", "--assets", "pack.bin"])
+            .expect("parse flash --release --assets");
+        assert!(matches!(
+            cli.command,
+            Command::Flash { image: None, release: Some(tag), assets: Some(assets), .. }
+                if tag == "latest" && assets == Path::new("pack.bin")
+        ));
+    }
+
+    #[test]
+    fn pack_cmd_and_load_asset_pack_round_trip_library_and_bin() {
+        let tmp = TempDir::new("pack");
+        let lib_dir = tmp.path().join("lib");
+        let out_bin = tmp.path().join("packed").join("assets.bin");
+
+        let mut lib = AssetLibrary::init_custom_only(&lib_dir).expect("init library");
+        let frame = ctrl87_core::assets::encode::RasterImage { width: 16, height: 12, rgb: vec![0x80; 16 * 12 * 3] };
+        let png = ctrl87_core::assets::encode::encode_png(&[&frame], None).expect("encode png");
+        let png_path = tmp.path().join("logo.png");
+        std::fs::write(&png_path, &png).expect("write png");
+        lib.import_media_file(&png_path, Some("Logo"), ctrl87_core::assets::media::MediaImportOptions::default())
+            .expect("import logo");
+
+        pack_cmd(&lib_dir, &out_bin).expect("pack_cmd");
+        assert!(out_bin.exists());
+
+        let (from_dir, summary_dir) = load_asset_pack(&lib_dir).expect("load from dir");
+        let (from_bin, summary_bin) = load_asset_pack(&out_bin).expect("load from bin");
+        assert_eq!(from_dir, from_bin);
+        assert_eq!(summary_dir.total_bytes, from_bin.len());
+        assert_eq!(summary_bin.total_bytes, from_bin.len());
+        assert_eq!(summary_dir.enabled_slots, 1);
+        assert_eq!(summary_bin.enabled_slots, 1);
+
+        let formatted = summary_dir.format();
+        assert!(formatted.contains("/ 468 KiB"), "expected 468 KiB budget in:\n{formatted}");
+        assert!(formatted.contains("custom-logo"), "expected slot id in:\n{formatted}");
+
+        // Over-budget .bin is rejected.
+        let over_bin = tmp.path().join("over.bin");
+        let mut oversized = from_bin;
+        oversized.resize(asset_partition::MAX_SIZE + 1, 0xFF);
+        std::fs::write(&over_bin, &oversized).expect("write oversized");
+        assert!(load_asset_pack(&over_bin).is_err());
+    }
 }

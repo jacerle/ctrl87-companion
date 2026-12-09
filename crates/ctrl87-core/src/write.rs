@@ -350,7 +350,7 @@ mod tests {
         let cancel = CancelToken::new();
         cancel.cancel();
         assert!(matches!(execute(&mut dev, &plan, &mut NoProgress, &cancel), Err(Error::Cancelled)));
-        assert!(dev.downloads().is_empty());
+        assert_eq!(dev.downloads(), []);
     }
 
     #[test]

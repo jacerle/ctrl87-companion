@@ -702,6 +702,6 @@ mod tests {
         assert!(matches!(x.download(0xD0000, &[0; 0x800]), Err(Error::Unaligned(_))));
         assert!(matches!(x.dump(0xFF000, &mut [0; 0x2000]), Err(Error::OutOfFlash { .. })));
         drop(x);
-        assert!(dev.lines.is_empty());
+        assert_eq!(dev.lines, Vec::<String>::new());
     }
 }

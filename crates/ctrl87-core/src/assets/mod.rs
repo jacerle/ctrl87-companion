@@ -105,7 +105,7 @@ impl<'a> Fw113Source<'a> {
     /// Reads `count` little-endian `u32` words starting at fw 1.13 address `addr`.
     pub fn u32s(&self, addr: u32, count: usize) -> Result<Vec<u32>> {
         let bytes = self.read(addr, count * 4)?;
-        Ok(bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        Ok(bytes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect())
     }
 }
 
@@ -183,8 +183,8 @@ mod tests {
 
         // RGB565: 0xE318 (fw 1.13's default pink GIF pixel) -> R=0xE0, G=0x60, B=0xC0.
         let mut rgb565_raw = [0u8; RGB565_LEN];
-        for chunk in rgb565_raw.chunks_exact_mut(2) {
-            chunk.copy_from_slice(&0xE318u16.to_le_bytes());
+        for chunk in rgb565_raw.as_chunks_mut::<2>().0 {
+            *chunk = 0xE318u16.to_le_bytes();
         }
         let f = decode_rgb565(&rgb565_raw);
         assert_eq!(f.pixels[0][0], [0xE0, 0x60, 0xC0]);

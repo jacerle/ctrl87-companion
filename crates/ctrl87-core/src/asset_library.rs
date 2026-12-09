@@ -18,6 +18,7 @@
 //! All paths recorded in `manifest.json` are relative to `<library_dir>/`, so the directory can be moved or archived
 //! freely. The **Stock Backup** (1 MiB flash dump) is stored separately and never modified.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
@@ -26,9 +27,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{CancelToken, Progress, Transport};
 use crate::asset_partition::{
-    AssetPartition, DisplaySlot, KEY_LABELS_LEN, KeyLabelsData, LIGHTING_TABLES_LEN, LightingTablesData, SlotEncoding,
+    AssetPartition, DisplaySlot, HEADER_LEN, KEY_LABELS_LEN, KeyLabelsData, LIGHTING_TABLES_LEN, LightingTablesData,
+    MAX_DISPLAY_SLOTS, MAX_SIZE, SLOT_DESCRIPTOR_LEN, SLOT_TABLE_HEADER_LEN, SlotEncoding,
 };
 use crate::assets::extractor::{ExtractedStockAssets, ExtractorRegistry, SlotOrigin};
+use crate::assets::media::{MediaImportOptions, import_media};
 use crate::assets::write_file;
 use crate::flashmap::FLASH_SIZE;
 use crate::ops;
@@ -45,6 +48,8 @@ pub const LIGHTING_TABLES_FILE: &str = "lighting_tables.bin";
 pub const KEY_LABELS_FILE: &str = "key_labels.bin";
 /// Subdirectory holding raw **Display Slot** frame binaries.
 pub const SLOTS_DIR: &str = "slots";
+/// Subdirectory holding preserved original custom media files so import options can be adjusted later.
+pub const MEDIA_DIR: &str = "media";
 
 /// Metadata for a saved, untouched 1 MiB **Stock Backup**.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +82,16 @@ pub enum LibrarySource {
     },
 }
 
+/// Preserved source media and import settings for a `Custom` **Display Slot**.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomImportMetadata {
+    /// Relative path to the preserved original media file inside the library (e.g. `"media/custom-wave.png"`).
+    pub source_file: String,
+    /// Import options used to produce the encoded slot frames.
+    #[serde(flatten)]
+    pub options: MediaImportOptions,
+}
+
 /// One **Display Slot** entry in `manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotEntry {
@@ -106,6 +121,59 @@ pub struct SlotEntry {
     pub delays_ms: Vec<u16>,
     /// Relative path to the raw pixel frames binary inside the library directory (e.g. `"slots/stock-eyes.bin"`).
     pub data_file: String,
+    /// Preserved source media and import settings for `Custom` slots (absent for stock/legacy slots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import: Option<CustomImportMetadata>,
+}
+impl SlotEntry {
+    /// Exact packed byte cost of this slot when enabled (24 B descriptor + pixel frames + optional order/delay tables).
+    #[must_use]
+    pub fn packed_bytes(&self) -> usize {
+        SLOT_DESCRIPTOR_LEN
+            + usize::from(self.frame_count) * self.encoding.frame_bytes()
+            + self.frame_order.len() * 2
+            + self.delays_ms.len() * 2
+    }
+}
+
+/// Per-slot frame count and byte cost within an **Asset Library**.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotBudget {
+    /// Slot identifier.
+    pub id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Whether this slot is currently enabled for packing.
+    pub enabled: bool,
+    /// Pixel encoding (`Mono`, `Rgb565`, or `Rgb888`).
+    pub encoding: SlotEncoding,
+    /// Number of unique stored frames.
+    pub frame_count: u16,
+    /// Exact packed byte cost of this slot when enabled (descriptor + pixel frames + order/delay tables).
+    pub packed_bytes: usize,
+}
+
+/// Exact Bank B **Asset Partition** budget summary for an **Asset Library**.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetSummary {
+    /// Fixed partition header size in bytes (64 B).
+    pub header_bytes: usize,
+    /// **Lighting Tables** section size in bytes (1,756 B if present, else 0).
+    pub lighting_tables_bytes: usize,
+    /// **Key Labels** section size in bytes (2,304 B if present, else 0).
+    pub key_labels_bytes: usize,
+    /// **Display Slots** table header size in bytes (4 B if any slot is enabled, else 0).
+    pub slot_table_header_bytes: usize,
+    /// Per-slot breakdown in manifest order (both enabled and disabled slots).
+    pub slots: Vec<SlotBudget>,
+    /// Number of enabled **Display Slots**.
+    pub enabled_slot_count: usize,
+    /// Total packed **Asset Partition** size in bytes (including header, optional sections, and enabled slots).
+    pub total_bytes: usize,
+    /// Maximum allowed **Asset Partition** size in bytes (`479,232` B = 468 KiB).
+    pub max_bytes: usize,
+    /// `true` if `total_bytes <= max_bytes` and `enabled_slot_count <= MAX_DISPLAY_SLOTS`.
+    pub fits: bool,
 }
 
 /// Versioned `manifest.json` describing a local **Asset Library**.
@@ -240,6 +308,7 @@ impl AssetLibrary {
                 frame_order: item.slot.frame_order.clone(),
                 delays_ms: item.slot.delays_ms.clone(),
                 data_file: rel,
+                import: None,
             });
         }
 
@@ -374,6 +443,7 @@ impl AssetLibrary {
                 frame_order: item.slot.frame_order.clone(),
                 delays_ms: item.slot.delays_ms.clone(),
                 data_file: rel,
+                import: None,
             });
         }
         slots.extend(custom_slots);
@@ -460,6 +530,244 @@ impl AssetLibrary {
         Ok(AssetPartition { lighting_tables, key_labels, display_slots })
     }
 
+    /// Packs this library's **Lighting Tables**, **Key Labels**, and enabled **Display Slots** into the binary
+    /// Bank B **Asset Partition** (failing with [`crate::asset_partition::AssetPartitionError::TooLarge`] if it exceeds 468 KiB).
+    pub fn pack_asset_partition(&self) -> Result<Vec<u8>> {
+        let partition = self.to_asset_partition()?;
+        Ok(partition.pack()?)
+    }
+
+    /// Computes the exact Bank B **Asset Partition** byte budget from the manifest without reading slot binaries.
+    #[must_use]
+    pub fn budget(&self) -> BudgetSummary {
+        let header_bytes = HEADER_LEN;
+        let lighting_tables_bytes = if self.manifest.lighting_tables.is_some() { LIGHTING_TABLES_LEN } else { 0 };
+        let key_labels_bytes = if self.manifest.key_labels.is_some() { KEY_LABELS_LEN } else { 0 };
+
+        let mut slots = Vec::with_capacity(self.manifest.slots.len());
+        let mut enabled_slot_count = 0usize;
+        let mut enabled_slots_bytes = 0usize;
+
+        for entry in &self.manifest.slots {
+            let packed_bytes = entry.packed_bytes();
+            if entry.enabled {
+                enabled_slot_count += 1;
+                enabled_slots_bytes += packed_bytes;
+            }
+            slots.push(SlotBudget {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                enabled: entry.enabled,
+                encoding: entry.encoding,
+                frame_count: entry.frame_count,
+                packed_bytes,
+            });
+        }
+
+        let slot_table_header_bytes = if enabled_slot_count > 0 { SLOT_TABLE_HEADER_LEN } else { 0 };
+        let total_bytes =
+            header_bytes + lighting_tables_bytes + key_labels_bytes + slot_table_header_bytes + enabled_slots_bytes;
+        let max_bytes = MAX_SIZE;
+        let fits = total_bytes <= max_bytes && enabled_slot_count <= MAX_DISPLAY_SLOTS;
+
+        BudgetSummary {
+            header_bytes,
+            lighting_tables_bytes,
+            key_labels_bytes,
+            slot_table_header_bytes,
+            slots,
+            enabled_slot_count,
+            total_bytes,
+            max_bytes,
+            fits,
+        }
+    }
+
+    /// Imports a custom media file (`PNG`, `GIF`, `APNG`, `JPEG`) at `path` into a new `Custom` **Display Slot**,
+    /// preserving the original media file inside the library so import options can be tweaked later.
+    pub fn import_media_file(
+        &mut self,
+        path: &Path,
+        name: Option<&str>,
+        options: MediaImportOptions,
+    ) -> Result<SlotEntry> {
+        let bytes = std::fs::read(path)
+            .map_err(|source| Error::Io { context: format!("reading {}", path.display()), source })?;
+        let derived_name =
+            path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()).unwrap_or("Custom Media");
+        let display_name = name.filter(|s| !s.trim().is_empty()).unwrap_or(derived_name);
+        self.import_media_bytes(&bytes, display_name, options)
+    }
+
+    /// Imports custom media bytes (`PNG`, `GIF`, `APNG`, `JPEG`) into a new `Custom` **Display Slot**,
+    /// preserving the original bytes inside `media/` and writing encoded frames to `slots/`.
+    pub fn import_media_bytes(&mut self, bytes: &[u8], name: &str, options: MediaImportOptions) -> Result<SlotEntry> {
+        let imported = import_media(bytes, options)?;
+        let id = self.generate_unique_slot_id(name);
+        let clean_name = if name.trim().is_empty() { id.clone() } else { name.trim().to_owned() };
+
+        let data_rel = format!("{SLOTS_DIR}/{id}.bin");
+        let data_abs = resolve_relative_path(&self.dir, &data_rel)?;
+        write_file(&data_abs, &imported.slot.frame_data)?;
+
+        let source_rel = format!("{MEDIA_DIR}/{id}.{}", imported.format.extension());
+        let source_abs = resolve_relative_path(&self.dir, &source_rel)?;
+        write_file(&source_abs, bytes)?;
+
+        let entry = SlotEntry {
+            id,
+            name: clean_name,
+            origin: SlotOrigin::Custom,
+            enabled: true,
+            encoding: imported.slot.encoding,
+            flags: imported.slot.flags,
+            frame_count: imported.slot.frame_count,
+            default_delay_ms: imported.slot.default_delay_ms,
+            frame_order: imported.slot.frame_order,
+            delays_ms: imported.slot.delays_ms,
+            data_file: data_rel,
+            import: Some(CustomImportMetadata { source_file: source_rel, options }),
+        };
+
+        self.manifest.slots.push(entry.clone());
+        self.save_manifest()?;
+        Ok(entry)
+    }
+
+    /// Re-encodes an existing `Custom` **Display Slot** from its preserved source media using updated `options`.
+    pub fn update_slot_import_options(&mut self, id: &str, options: MediaImportOptions) -> Result<SlotEntry> {
+        let idx = self.find_slot_index(id)?;
+        let source_rel = self.manifest.slots[idx]
+            .import
+            .as_ref()
+            .map(|m| m.source_file.clone())
+            .ok_or_else(|| Error::Asset(format!("slot '{id}' has no preserved custom source media")))?;
+
+        let source_abs = resolve_relative_path(&self.dir, &source_rel)?;
+        let source_bytes = std::fs::read(&source_abs)
+            .map_err(|source| Error::Io { context: format!("reading {}", source_abs.display()), source })?;
+        let imported = import_media(&source_bytes, options)?;
+
+        let data_abs = resolve_relative_path(&self.dir, &self.manifest.slots[idx].data_file)?;
+        write_file(&data_abs, &imported.slot.frame_data)?;
+
+        let entry = &mut self.manifest.slots[idx];
+        entry.encoding = imported.slot.encoding;
+        entry.flags = imported.slot.flags;
+        entry.frame_count = imported.slot.frame_count;
+        entry.default_delay_ms = imported.slot.default_delay_ms;
+        entry.frame_order = imported.slot.frame_order;
+        entry.delays_ms = imported.slot.delays_ms;
+        entry.import = Some(CustomImportMetadata { source_file: source_rel, options });
+        let updated = entry.clone();
+
+        self.save_manifest()?;
+        Ok(updated)
+    }
+
+    /// Enables or disables a **Display Slot** by `id` and persists `manifest.json`.
+    pub fn set_slot_enabled(&mut self, id: &str, enabled: bool) -> Result<()> {
+        let idx = self.find_slot_index(id)?;
+        self.manifest.slots[idx].enabled = enabled;
+        self.save_manifest()
+    }
+
+    /// Removes a **Display Slot** by `id`, deletes its binary frames (and preserved source media if custom),
+    /// and persists `manifest.json`.
+    pub fn remove_slot(&mut self, id: &str) -> Result<SlotEntry> {
+        let idx = self.find_slot_index(id)?;
+        let removed = self.manifest.slots.remove(idx);
+
+        let data_abs = resolve_relative_path(&self.dir, &removed.data_file)?;
+        remove_file_if_exists(&data_abs)?;
+        if let Some(meta) = &removed.import {
+            let source_abs = resolve_relative_path(&self.dir, &meta.source_file)?;
+            remove_file_if_exists(&source_abs)?;
+        }
+
+        self.save_manifest()?;
+        Ok(removed)
+    }
+
+    /// Moves a **Display Slot** with `id` to `to_index` in the manifest order and persists `manifest.json`.
+    pub fn move_slot(&mut self, id: &str, to_index: usize) -> Result<()> {
+        let from_index = self.find_slot_index(id)?;
+        if to_index >= self.manifest.slots.len() {
+            return Err(Error::Asset(format!(
+                "target slot index {to_index} out of bounds (have {} slots)",
+                self.manifest.slots.len()
+            )));
+        }
+        let slot = self.manifest.slots.remove(from_index);
+        self.manifest.slots.insert(to_index, slot);
+        self.save_manifest()
+    }
+
+    /// Reorders all **Display Slots** to match `ordered_ids` (which must be an exact permutation of existing slot IDs)
+    /// and persists `manifest.json`.
+    pub fn reorder_slots<S: AsRef<str>>(&mut self, ordered_ids: &[S]) -> Result<()> {
+        if ordered_ids.len() != self.manifest.slots.len() {
+            return Err(Error::Asset(format!(
+                "reorder_slots received {} IDs, expected {}",
+                ordered_ids.len(),
+                self.manifest.slots.len()
+            )));
+        }
+        let mut by_id: HashMap<String, SlotEntry> =
+            self.manifest.slots.iter().cloned().map(|s| (s.id.clone(), s)).collect();
+        let mut reordered = Vec::with_capacity(ordered_ids.len());
+        for id in ordered_ids {
+            let id_str = id.as_ref();
+            let Some(slot) = by_id.remove(id_str) else {
+                return Err(Error::Asset(format!("unknown or duplicate slot id in reorder_slots: '{id_str}'")));
+            };
+            reordered.push(slot);
+        }
+        self.manifest.slots = reordered;
+        self.save_manifest()
+    }
+
+    fn find_slot_index(&self, id: &str) -> Result<usize> {
+        self.manifest
+            .slots
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or_else(|| Error::Asset(format!("display slot '{id}' not found")))
+    }
+
+    fn generate_unique_slot_id(&self, name: &str) -> String {
+        let mut slug = String::new();
+        let mut prev_dash = false;
+        for ch in name.chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                prev_dash = false;
+            } else if !prev_dash && !slug.is_empty() {
+                slug.push('-');
+                prev_dash = true;
+            }
+        }
+        let trimmed = slug.trim_end_matches('-');
+        let base = if trimmed.is_empty() {
+            "custom-media".to_owned()
+        } else if trimmed.starts_with("custom-") {
+            trimmed.to_owned()
+        } else {
+            format!("custom-{trimmed}")
+        };
+
+        if !self.manifest.slots.iter().any(|s| s.id == base) {
+            return base;
+        }
+        for suffix in 2u32.. {
+            let candidate = format!("{base}-{suffix}");
+            if !self.manifest.slots.iter().any(|s| s.id == candidate) {
+                return candidate;
+            }
+        }
+        unreachable!("u32 suffix space cannot be exhausted by in-memory slots")
+    }
+
     /// Validates all paths, file sizes, and slot descriptors referenced by the manifest.
     fn validate(&self) -> Result<()> {
         if let Some(rel) = &self.manifest.lighting_tables {
@@ -478,9 +786,18 @@ impl AssetLibrary {
                 return Err(Error::Asset(format!("{rel} has length {}, expected {KEY_LABELS_LEN}", meta.len())));
             }
         }
+        let mut seen_ids = HashSet::with_capacity(self.manifest.slots.len());
         for (index, entry) in self.manifest.slots.iter().enumerate() {
+            if !seen_ids.insert(entry.id.as_str()) {
+                return Err(Error::Asset(format!("duplicate display slot id '{}'", entry.id)));
+            }
             let slot = self.load_slot(entry)?;
             slot.validate(index)?;
+            if let Some(meta) = &entry.import {
+                let source_path = resolve_relative_path(&self.dir, &meta.source_file)?;
+                std::fs::metadata(&source_path)
+                    .map_err(|source| Error::Io { context: format!("stat {}", source_path.display()), source })?;
+            }
         }
         Ok(())
     }
@@ -602,4 +919,12 @@ fn resolve_relative_path(base: &Path, rel: &str) -> Result<PathBuf> {
         return Err(Error::Asset(format!("manifest path is invalid: {rel}")));
     }
     Ok(base.join(clean))
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(Error::Io { context: format!("removing {}", path.display()), source }),
+    }
 }

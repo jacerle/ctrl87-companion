@@ -188,6 +188,19 @@ pub fn decode_bgr(raw: &[u8]) -> Frame {
     Frame { pixels }
 }
 
+/// Decodes a 576-byte RGB888 frame (`192 × [R, G, B]`).
+#[must_use]
+pub fn decode_rgb888(raw: &[u8]) -> Frame {
+    let mut pixels = [[[0u8; 3]; COLS]; ROWS];
+    for (r, row) in pixels.iter_mut().enumerate() {
+        for (c, px) in row.iter_mut().enumerate() {
+            let base = 3 * (COLS * r + c);
+            *px = [raw[base], raw[base + 1], raw[base + 2]];
+        }
+    }
+    Frame { pixels }
+}
+
 /// Decodes a 384-byte little-endian RGB565 frame the way fw 1.13 expands it:
 /// `R = (v >> 8) & 0xF8`, `G = ((v >> 5) << 2) & 0xFF`, `B = (v << 3) & 0xFF`.
 #[must_use]

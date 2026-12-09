@@ -11,6 +11,7 @@ pub mod display;
 pub mod encode;
 pub mod extractor;
 pub mod lighting;
+pub mod media;
 
 use std::path::Path;
 

@@ -15,6 +15,7 @@ clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
 flate2 = "1"
 gif = "0.14"
+image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg"] }
 nusb = "0.2.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

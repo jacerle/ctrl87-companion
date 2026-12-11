@@ -274,10 +274,10 @@ pub fn spawn_guided_init_custom(tx: Sender<UiEvent>, library_dir: PathBuf) {
     });
 }
 
-/// Executes the full safe write flow with a new mandatory pre-write backup.
-pub fn spawn_write(tx: Sender<UiEvent>, target: WriteTarget, backup_path: PathBuf, cancel: CancelToken) {
+/// Executes the safe write flow, optionally saving a verified double-read pre-write backup first.
+pub fn spawn_write(tx: Sender<UiEvent>, target: WriteTarget, backup_path: Option<PathBuf>, cancel: CancelToken) {
     std::thread::spawn(move || {
-        let res = run_write(&tx, target, &backup_path, &cancel).map(|outcome| match outcome {
+        let res = run_write(&tx, target, backup_path.as_deref(), &cancel).map(|outcome| match outcome {
             WriteOutcome::Completed(msg) | WriteOutcome::Cancelled(msg) => msg,
         });
         let _ = tx.send(UiEvent::Finished(res));
@@ -296,7 +296,7 @@ pub fn spawn_guided_flash(
 ) {
     std::thread::spawn(move || {
         let pre_write_path = logic::pre_write_backup_path(&existing_backup.path);
-        let res = run_write(&tx, target, &pre_write_path, &cancel);
+        let res = run_write(&tx, target, Some(&pre_write_path), &cancel);
         let _ = tx.send(UiEvent::GuidedFlashDone(res));
         std::thread::sleep(std::time::Duration::from_millis(800));
         let _ = tx.send(UiEvent::Detected(device::detect()));
@@ -306,7 +306,7 @@ pub fn spawn_guided_flash(
 fn run_write(
     tx: &Sender<UiEvent>,
     target: WriteTarget,
-    backup_path: &Path,
+    backup_path: Option<&Path>,
     cancel: &CancelToken,
 ) -> Result<WriteOutcome> {
     let resolved = match target {
@@ -331,7 +331,12 @@ fn run_write(
     let mut session = keyboard.open_session()?;
     let mut progress = ChannelProgress::new(tx.clone());
 
-    let current = match ops::full_dump(&mut session, &mut progress, cancel) {
+    let read_res = if backup_path.is_some() {
+        ops::full_dump(&mut session, &mut progress, cancel)
+    } else {
+        ops::read(&mut session, 0..FLASH_SIZE, Phase::Read, &mut progress, cancel)
+    };
+    let current = match read_res {
         Ok(data) => data,
         Err(e) => {
             let _ = keyboard.close_session(session);
@@ -339,12 +344,15 @@ fn run_write(
         }
     };
 
-    let backup_sha = match save_dump_with_sidecar(backup_path, &current) {
-        Ok(sha) => sha,
-        Err(e) => {
-            let _ = keyboard.close_session(session);
-            return Err(e);
-        }
+    let backup_sha = match backup_path {
+        Some(path) => match save_dump_with_sidecar(path, &current) {
+            Ok(sha) => Some(sha),
+            Err(e) => {
+                let _ = keyboard.close_session(session);
+                return Err(e);
+            }
+        },
+        None => None,
     };
 
     let plan_res = match &resolved {
@@ -373,7 +381,8 @@ fn run_write(
         _ => None,
     };
     let vendor_warning = matches!(&resolved, WriteTarget::VendorBankB(_));
-    let summary = logic::format_plan(backup_path, &backup_sha, &plan, boot_differs, asset_pack_bytes, vendor_warning);
+    let backup_info = backup_path.zip(backup_sha.as_deref());
+    let summary = logic::format_plan(backup_info, &plan, boot_differs, asset_pack_bytes, vendor_warning);
 
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     let _ = tx.send(UiEvent::ConfirmWrite { summary, reply: reply_tx });
@@ -384,10 +393,11 @@ fn run_write(
     }
 
     if let Err(e) = write::execute(&mut session, &plan, &mut progress, cancel) {
-        return Err(Error::Protocol(format!(
-            "{e}. The keyboard is still in loader mode; retry or restore {}",
-            backup_path.display()
-        )));
+        let recovery = match backup_path {
+            Some(path) => format!("retry or restore {}", path.display()),
+            None => String::from("retry or restore a saved backup"),
+        };
+        return Err(Error::Protocol(format!("{e}. The keyboard is still in loader mode; {recovery}")));
     }
     keyboard.close_session(session)?;
     Ok(WriteOutcome::Completed(format!("Written and verified ({:#x} bytes); keyboard is restarting", plan.bytes())))

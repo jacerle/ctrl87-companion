@@ -515,19 +515,34 @@ pub fn import_options_from_controls(
     }
 }
 
+/// Returns `true` when running inside a Flatpak sandbox (`/.flatpak-info` is present).
+///
+/// Inside Flatpak without `--filesystem=home`, `$HOME` is an ephemeral tmpfs, so file/folder paths must be chosen
+/// through the XDG portal instead of defaulting to `$HOME`.
+#[must_use]
+pub fn is_flatpak() -> bool {
+    Path::new("/.flatpak-info").exists()
+}
+
 /// Formats the pre-write confirmation summary shown to the user before erasing and programming flash.
 #[must_use]
 pub fn format_plan(
-    backup_path: &Path,
-    backup_sha: &str,
+    backup: Option<(&Path, &str)>,
     plan: &WritePlan,
     boot_area_differs: bool,
     asset_pack_bytes: Option<usize>,
     vendor_overwrites_assets_warning: bool,
 ) -> String {
     let mut s = String::new();
-    let short_sha = if backup_sha.len() >= 12 { &backup_sha[..12] } else { backup_sha };
-    let _ = writeln!(s, "Backup saved: {} (SHA-256 {short_sha}…)", backup_path.display());
+    match backup {
+        Some((backup_path, backup_sha)) => {
+            let short_sha = if backup_sha.len() >= 12 { &backup_sha[..12] } else { backup_sha };
+            let _ = writeln!(s, "Backup saved: {} (SHA-256 {short_sha}…)", backup_path.display());
+        }
+        None => {
+            let _ = writeln!(s, "Backup: skipped (flash read for bootloader check and sector diffing)");
+        }
+    }
 
     if let Some(pack_len) = asset_pack_bytes {
         #[allow(clippy::cast_precision_loss)]
@@ -794,11 +809,15 @@ mod tests {
             runs: std::iter::once(0x78000..0x81000).collect(),
             boot: BootReport { banks: None, boots: Some(Bank::A) },
         };
-        let summary = format_plan(Path::new("/tmp/bak.bin"), "0123456789abcdef", &plan, false, Some(36_314), true);
+        let summary =
+            format_plan(Some((Path::new("/tmp/bak.bin"), "0123456789abcdef")), &plan, false, Some(36_314), true);
         assert!(summary.contains("35.5 / 468 KiB"), "summary:\n{summary}");
         assert!(summary.contains("Asset Partition"), "summary:\n{summary}");
         assert!(summary.contains("overwrites any Bank B Asset Partition"), "summary:\n{summary}");
         assert!(summary.contains("boot bank A"), "summary:\n{summary}");
+
+        let no_bak = format_plan(None, &plan, false, None, false);
+        assert!(no_bak.contains("Backup: skipped"), "summary:\n{no_bak}");
     }
 
     #[test]

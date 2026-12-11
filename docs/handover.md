@@ -54,3 +54,17 @@ bundled), boot area never written, dongle out of scope, every write with backup 
 
 - Flash dumps hold BLE pairing keys and vendor firmware: `*.bin` is git-ignored; never commit them.
 - `a.bin.sha256` / `c.bin.sha256` in the repo root are test leftovers (untracked).
+
+## Resolved in v1.1.1 (2026-12-11)
+
+- **Firmware version display (`crates/ctrl87-core/src/device.rs`):** `parse_info_version` now parses both `; sysclk`
+  and `v0.56.0-rc.1`'s trimmed `; stack` `info` output so the CLI and GTK Keyboard status row display the full version.
+- **Flatpak sandbox backup paths & `.sha256` sidecars (`setup_dialog.rs`, `window.rs`, `logic.rs`):** Guided Setup
+  detects Flatpak (`/.flatpak-info`) and requires picking real host folders via the portal instead of defaulting to the
+  ephemeral `$HOME` tmpfs; backup pickers now select a folder so both `.bin` and `.bin.sha256` (plus Step 3 pre-write
+  backups) sync cleanly to the host.
+- **Optional pre-write backup (`window.rs`, `worker.rs`, `logic.rs`):** Flashing asks whether to save a verified 1 MiB
+  backup to a folder first or flash without saving a new backup (single-read flash check + sector diffing).
+- **Asset Manager header layout (`assets_view.rs`):** Moved the `Open Library…` / `New Library…` / `Extract from
+  Stock…` buttons into their own row below `Local Asset Library` so the title and path have full width.
+- **Rust 1.100 Clippy lints:** Replaced `assert!(….is_empty())` in `media_importer.rs` and `asset_library.rs`.

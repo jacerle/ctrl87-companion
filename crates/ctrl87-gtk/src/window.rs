@@ -432,13 +432,13 @@ fn connect_signals(
         if st.busy.get() {
             return;
         }
-        let dialog =
-            gtk4::FileDialog::builder().title("Save 1 MiB Flash Backup").initial_name(default_backup_name()).build();
+        let dialog = gtk4::FileDialog::builder().title("Choose Folder for 1 MiB Flash Backup").build();
         let st2 = Rc::clone(&st);
-        dialog.save(Some(&st.window), gio::Cancellable::NONE, move |res| {
+        dialog.select_folder(Some(&st.window), gio::Cancellable::NONE, move |res| {
             if let Ok(file) = res
-                && let Some(path) = file.path()
+                && let Some(dir) = file.path()
             {
+                let path = dir.join(default_backup_name());
                 let cancel = CancelToken::new();
                 st2.set_busy(true, Some("Starting backup…"), Some(cancel.clone()));
                 worker::spawn_dump(st2.tx.clone(), path, cancel);
@@ -531,19 +531,45 @@ fn connect_signals(
 }
 
 fn pick_backup_and_write(state: &Rc<UiState>, target: WriteTarget) {
-    let dialog = gtk4::FileDialog::builder()
-        .title("Save Mandatory Pre-Write Backup")
-        .initial_name(default_backup_name())
+    let prompt = adw::AlertDialog::builder()
+        .heading("Save a Flash Backup First?")
+        .body(
+            "You can save a verified 1 MiB flash backup (and .sha256 checksum) to a folder before writing, or skip \
+             if you already have a recent backup.",
+        )
         .build();
+    prompt.add_responses(&[
+        ("cancel", "Cancel"),
+        ("skip", "Flash Without Backup"),
+        ("backup", "Choose Backup Folder…"),
+    ]);
+    prompt.set_response_appearance("backup", adw::ResponseAppearance::Suggested);
+    prompt.set_default_response(Some("backup"));
+    prompt.set_close_response("cancel");
+
     let st = Rc::clone(state);
-    dialog.save(Some(&state.window), gio::Cancellable::NONE, move |res| {
-        if let Ok(file) = res
-            && let Some(backup_path) = file.path()
-        {
-            let cancel = CancelToken::new();
-            st.set_busy(true, Some("Backing up flash before writing…"), Some(cancel.clone()));
-            worker::spawn_write(st.tx.clone(), target.clone(), backup_path, cancel);
+    prompt.choose(&state.window, gio::Cancellable::NONE, move |resp| match resp.as_str() {
+        "backup" => {
+            let dialog = gtk4::FileDialog::builder().title("Choose Folder for Pre-Write Flash Backup").build();
+            let st2 = Rc::clone(&st);
+            let target2 = target.clone();
+            dialog.select_folder(Some(&st.window), gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(dir) = file.path()
+                {
+                    let backup_path = dir.join(default_backup_name());
+                    let cancel = CancelToken::new();
+                    st2.set_busy(true, Some("Backing up flash before writing…"), Some(cancel.clone()));
+                    worker::spawn_write(st2.tx.clone(), target2.clone(), Some(backup_path), cancel);
+                }
+            });
         }
+        "skip" => {
+            let cancel = CancelToken::new();
+            st.set_busy(true, Some("Reading flash before writing…"), Some(cancel.clone()));
+            worker::spawn_write(st.tx.clone(), target.clone(), None, cancel);
+        }
+        _ => {}
     });
 }
 

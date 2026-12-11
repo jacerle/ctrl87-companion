@@ -82,7 +82,14 @@ impl AssetManager {
             )
             .valign(gtk4::Align::Center)
             .build();
-        let lib_btns = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let lib_btns = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(6)
+            .margin_top(10)
+            .margin_bottom(10)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
         lib_btns.append(&open_lib_btn);
         lib_btns.append(&new_lib_btn);
         lib_btns.append(&extract_stock_btn);
@@ -91,10 +98,12 @@ impl AssetManager {
             .title("Local Asset Library")
             .subtitle("Open an existing Asset Library folder, create a new one, or extract from a Stock Backup")
             .build();
-        library_row.add_suffix(&lib_btns);
+        let lib_actions_row =
+            adw::PreferencesRow::builder().activatable(false).selectable(false).child(&lib_btns).build();
 
         let library_group = adw::PreferencesGroup::builder().title("Asset Library").build();
         library_group.add(&library_row);
+        library_group.add(&lib_actions_row);
 
         // --- Budget & Flash Bank B group ---
         let budget_label = gtk4::Label::builder()

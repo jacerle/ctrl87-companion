@@ -54,7 +54,7 @@ fn static_png_composites_alpha_over_black_and_encodes_rgb565_and_rgb888() {
     assert_eq!(imported_565.slot.encoding, SlotEncoding::Rgb565);
     assert_eq!(imported_565.slot.frame_count, 1);
     assert_eq!(imported_565.slot.default_delay_ms, 0);
-    assert!(imported_565.slot.delays_ms.is_empty());
+    assert_eq!(imported_565.slot.delays_ms, [] as [u16; 0]);
     assert_eq!(imported_565.slot.frame_data.len(), RGB565_FRAME_LEN);
 
     let frame_565 = decode_rgb565(&imported_565.slot.frame_data);
@@ -230,7 +230,7 @@ fn animated_gif_and_apng_decode_and_reduce_frames_preserving_total_duration() {
             .expect("reduce apng to 1");
     assert_eq!(reduced_to_one.slot.frame_count, 1);
     assert_eq!(reduced_to_one.slot.default_delay_ms, 0);
-    assert!(reduced_to_one.slot.delays_ms.is_empty());
+    assert_eq!(reduced_to_one.slot.delays_ms, [] as [u16; 0]);
 
     // Uniform delays collapse into default_delay_ms with empty delays_ms to save bytes.
     let uniform_delays = vec![80u16; 6];
@@ -240,7 +240,7 @@ fn animated_gif_and_apng_decode_and_reduce_frames_preserving_total_duration() {
             .expect("reduce uniform apng");
     assert_eq!(uniform_reduced.slot.frame_count, 3);
     assert_eq!(uniform_reduced.slot.default_delay_ms, 160);
-    assert!(uniform_reduced.slot.delays_ms.is_empty());
+    assert_eq!(uniform_reduced.slot.delays_ms, [] as [u16; 0]);
 
     // max_frames == Some(0) is rejected cleanly.
     let err = import_media(&apng_bytes, MediaImportOptions { max_frames: Some(0), ..MediaImportOptions::default() })

@@ -32,9 +32,9 @@ pub struct SetupWizard {
     busy: Cell<bool>,
     cancel: RefCell<Option<CancelToken>>,
 
-    // Step 1 paths
-    backup_path: RefCell<PathBuf>,
-    library_dir: RefCell<PathBuf>,
+    // Step 1 folders (`None` until chosen via portal inside Flatpak)
+    backup_dir: RefCell<Option<PathBuf>>,
+    library_dir: RefCell<Option<PathBuf>>,
 
     // Shared releases for Step 3
     releases: RefCell<Vec<Release>>,
@@ -90,24 +90,34 @@ impl SetupWizard {
         let header = adw::HeaderBar::new();
         let stack = gtk4::Stack::builder().transition_type(gtk4::StackTransitionType::SlideLeftRight).build();
 
-        // --- Default paths ---
-        let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let default_backup = home.join(format!("ctrl87-stock-backup-{ts}.bin"));
-        let default_library = home.join("Ctrl87-Asset-Library");
+        // --- Default paths (inside Flatpak, $HOME is ephemeral so require choosing real host folders) ---
+        let (default_backup_dir, default_library) = if crate::logic::is_flatpak() {
+            (None, None)
+        } else {
+            let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
+            (Some(home.clone()), Some(home.join("Ctrl87-Asset-Library")))
+        };
 
         // --- Step 1: Backup and Extract ---
         let choose_backup_btn = gtk4::Button::builder().label("Choose…").valign(gtk4::Align::Center).build();
+        let backup_sub = default_backup_dir.as_ref().map_or_else(
+            || String::from("Not chosen yet — click Choose… to select a backup folder"),
+            |p| p.display().to_string(),
+        );
         let backup_path_row = adw::ActionRow::builder()
-            .title("Stock Backup File")
-            .subtitle(glib::markup_escape_text(&default_backup.display().to_string()))
+            .title("Stock Backup Folder")
+            .subtitle(glib::markup_escape_text(&backup_sub))
             .build();
         backup_path_row.add_suffix(&choose_backup_btn);
 
         let choose_lib_btn = gtk4::Button::builder().label("Choose…").valign(gtk4::Align::Center).build();
+        let lib_sub = default_library.as_ref().map_or_else(
+            || String::from("Not chosen yet — click Choose… to select an Asset Library folder"),
+            |p| p.display().to_string(),
+        );
         let library_dir_row = adw::ActionRow::builder()
             .title("Asset Library Folder")
-            .subtitle(glib::markup_escape_text(&default_library.display().to_string()))
+            .subtitle(glib::markup_escape_text(&lib_sub))
             .build();
         library_dir_row.add_suffix(&choose_lib_btn);
 
@@ -305,7 +315,7 @@ impl SetupWizard {
             state: RefCell::new(SetupState::BackupAndExtract),
             busy: Cell::new(false),
             cancel: RefCell::new(None),
-            backup_path: RefCell::new(default_backup),
+            backup_dir: RefCell::new(default_backup_dir),
             library_dir: RefCell::new(default_library),
             releases: RefCell::new(Vec::new()),
             stack,
@@ -481,7 +491,8 @@ impl SetupWizard {
         let busy = self.busy.get();
         self.stack.set_visible_child_name(state.page_name());
 
-        self.start_backup_btn.set_sensitive(!busy);
+        let step1_ready = self.backup_dir.borrow().is_some() && self.library_dir.borrow().is_some();
+        self.start_backup_btn.set_sensitive(!busy && step1_ready);
         self.choose_supported_btn.set_sensitive(!busy);
         self.custom_only_btn.set_sensitive(!busy);
         self.load_releases_btn.set_sensitive(!busy);
@@ -568,20 +579,15 @@ impl SetupWizard {
 
         let wiz = Rc::clone(self);
         choose_backup_btn.connect_clicked(move |_| {
-            let initial_name = wiz
-                .backup_path
-                .borrow()
-                .file_name()
-                .map_or_else(|| String::from("ctrl87-stock-backup.bin"), |n| n.to_string_lossy().into_owned());
-            let dialog =
-                gtk4::FileDialog::builder().title("Save Untouched Stock Backup").initial_name(initial_name).build();
+            let dialog = gtk4::FileDialog::builder().title("Choose Folder for Untouched Stock Backup").build();
             let wiz2 = Rc::clone(&wiz);
-            dialog.save(Some(&wiz.window), gio::Cancellable::NONE, move |res| {
+            dialog.select_folder(Some(&wiz.window), gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res
-                    && let Some(path) = file.path()
+                    && let Some(dir) = file.path()
                 {
-                    wiz2.backup_path_row.set_subtitle(&glib::markup_escape_text(&path.display().to_string()));
-                    *wiz2.backup_path.borrow_mut() = path;
+                    wiz2.backup_path_row.set_subtitle(&glib::markup_escape_text(&dir.display().to_string()));
+                    *wiz2.backup_dir.borrow_mut() = Some(dir);
+                    wiz2.sync_ui();
                 }
             });
         });
@@ -595,7 +601,8 @@ impl SetupWizard {
                     && let Some(dir) = file.path()
                 {
                     wiz2.library_dir_row.set_subtitle(&glib::markup_escape_text(&dir.display().to_string()));
-                    *wiz2.library_dir.borrow_mut() = dir;
+                    *wiz2.library_dir.borrow_mut() = Some(dir);
+                    wiz2.sync_ui();
                 }
             });
         });
@@ -605,19 +612,25 @@ impl SetupWizard {
             if wiz.busy.get() {
                 return;
             }
-            let backup_path = wiz.backup_path.borrow().clone();
+            let Some(backup_dir) = wiz.backup_dir.borrow().clone() else {
+                return;
+            };
+            let Some(library_dir) = wiz.library_dir.borrow().clone() else {
+                return;
+            };
+            let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let backup_path = backup_dir.join(format!("ctrl87-stock-backup-{ts}.bin"));
             if backup_path.exists() {
                 wiz.show_warning(
                     "Stock Backup Already Exists",
                     &format!(
-                        "Refusing to overwrite existing Stock Backup at {}.\nChoose a new filename so your original \
-                         factory dump stays untouched.",
+                        "Refusing to overwrite existing Stock Backup at {}.\nWait a moment or choose another folder \
+                         so your original factory dump stays untouched.",
                         backup_path.display()
                     ),
                 );
                 return;
             }
-            let library_dir = wiz.library_dir.borrow().clone();
             if library_dir.join(MANIFEST_FILE).exists() {
                 wiz.show_warning(
                     "Asset Library Already Exists",

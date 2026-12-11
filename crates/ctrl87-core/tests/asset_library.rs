@@ -355,14 +355,14 @@ fn non_113_dump_completes_backup_warns_and_allows_fallback_paths() {
     assert_eq!(custom_lib.manifest().source, LibrarySource::CustomOnly);
     assert!(custom_lib.manifest().lighting_tables.is_none());
     assert!(custom_lib.manifest().key_labels.is_none());
-    assert!(custom_lib.manifest().slots.is_empty());
+    assert_eq!(custom_lib.manifest().slots, []);
 
     let reopened = AssetLibrary::open(&lib_dir).expect("reopen custom-only");
     let packed = reopened.to_asset_partition().expect("partition").pack().expect("pack empty partition");
     let parsed = AssetPartition::parse(&packed).expect("parse empty partition");
     assert!(parsed.lighting_tables.is_none());
     assert!(parsed.key_labels.is_none());
-    assert!(parsed.display_slots.is_empty());
+    assert_eq!(parsed.display_slots, []);
 
     // Fallback path 2: supply a stock 1.13 firmware file to populate the library.
     let fw113_path = tmp.path().join("fw113.bin");

@@ -221,7 +221,7 @@ fn open_console() -> Result<Box<dyn serialport::SerialPort>> {
     })
 }
 
-/// Asks the console's `info` for the version (its first line is `<version>; sysclk …`).
+/// Asks the console's `info` for the version (its version line is `<version>; sysclk …` or `<version>; stack …`).
 fn console_version() -> Result<Option<String>> {
     let mut port = open_console()?;
     let _ = port.clear(serialport::ClearBuffer::Input);
@@ -243,7 +243,8 @@ fn console_version() -> Result<Option<String>> {
 }
 
 fn parse_info_version(text: &str) -> Option<String> {
-    text.lines().find_map(|l| l.split_once("; sysclk").map(|(v, _)| v.trim().to_owned()))
+    text.lines()
+        .find_map(|l| l.split_once("; sysclk").or_else(|| l.split_once("; stack")).map(|(v, _)| v.trim().to_owned()))
 }
 
 #[cfg(test)]
@@ -256,6 +257,8 @@ mod tests {
         assert_eq!(bcd_version(0x0205), "2.05");
         let reply = "info\r\nlighting: mode 3\r\nM4 0.14 (RMK 0.9); sysclk 160000000 Hz; mtime …\r\nstack: …";
         assert_eq!(parse_info_version(reply).as_deref(), Some("M4 0.14 (RMK 0.9)"));
+        let trimmed = "info\r\nM4 0.56.0 (RMK 0.9 + BLE); stack 15276/57916 free\r\nusb: Configured\r\n";
+        assert_eq!(parse_info_version(trimmed).as_deref(), Some("M4 0.56.0 (RMK 0.9 + BLE)"));
         assert_eq!(parse_info_version("info\r\nM4 0.14 (RMK"), None, "an incomplete line");
     }
 

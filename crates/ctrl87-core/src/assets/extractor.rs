@@ -358,7 +358,7 @@ fn extract_bgr_frames_as_rgb888(fw: &Fw113Source<'_>, ptr_table: u32, count: usi
     let mut out = Vec::with_capacity(count * BGR_LEN);
     for &addr in &addrs {
         let bgr = fw.read(addr, BGR_LEN)?;
-        for px in bgr.chunks_exact(3) {
+        for &px in bgr.as_chunks::<3>().0 {
             out.extend_from_slice(&[px[2], px[1], px[0]]);
         }
     }

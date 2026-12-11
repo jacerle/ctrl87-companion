@@ -198,8 +198,8 @@ impl LightingTablesData {
         };
 
         let mut wheel = [[0u8; 3]; 256];
-        for (dst, src) in wheel.iter_mut().zip(take(256 * 3).chunks_exact(3)) {
-            *dst = [src[0], src[1], src[2]];
+        for (dst, &src) in wheel.iter_mut().zip(take(256 * 3).as_chunks::<3>().0) {
+            *dst = src;
         }
         let mut breath = [0u8; 128];
         breath.copy_from_slice(take(128));
@@ -213,16 +213,16 @@ impl LightingTablesData {
         order.copy_from_slice(take(102));
 
         let mut rings = [[0u8; 12]; 9];
-        for (dst, src) in rings.iter_mut().zip(take(9 * 12).chunks_exact(12)) {
-            dst.copy_from_slice(src);
+        for (dst, &src) in rings.iter_mut().zip(take(9 * 12).as_chunks::<12>().0) {
+            *dst = src;
         }
         let mut spokes = [[0u8; 12]; 17];
-        for (dst, src) in spokes.iter_mut().zip(take(17 * 12).chunks_exact(12)) {
-            dst.copy_from_slice(src);
+        for (dst, &src) in spokes.iter_mut().zip(take(17 * 12).as_chunks::<12>().0) {
+            *dst = src;
         }
         let mut fountains = [[0u8; 28]; 5];
-        for (dst, src) in fountains.iter_mut().zip(take(5 * 28).chunks_exact(28)) {
-            dst.copy_from_slice(src);
+        for (dst, &src) in fountains.iter_mut().zip(take(5 * 28).as_chunks::<28>().0) {
+            *dst = src;
         }
         debug_assert_eq!(cursor, LIGHTING_TABLES_LEN);
 
@@ -258,8 +258,8 @@ impl KeyLabelsData {
             });
         }
         let mut glyphs = [[0u8; KEY_LABEL_LEN]; KEY_LABELS_COUNT];
-        for (dst, src) in glyphs.iter_mut().zip(bytes.chunks_exact(KEY_LABEL_LEN)) {
-            dst.copy_from_slice(src);
+        for (dst, &src) in glyphs.iter_mut().zip(bytes.as_chunks::<KEY_LABEL_LEN>().0) {
+            *dst = src;
         }
         Ok(Self { glyphs })
     }
@@ -678,8 +678,8 @@ fn parse_one_slot(data: &[u8], total_len: u32, index: usize, desc: &[u8]) -> Res
             return Err(AssetPartitionError::InvalidSlot { index, reason: "frame_order out of bounds" });
         }
         let mut order = Vec::with_capacity(usize::from(order_len));
-        for chunk in data[order_off as usize..order_end as usize].chunks_exact(2) {
-            let idx = u16::from_le_bytes([chunk[0], chunk[1]]);
+        for &chunk in data[order_off as usize..order_end as usize].as_chunks::<2>().0 {
+            let idx = u16::from_le_bytes(chunk);
             if idx >= frame_count {
                 return Err(AssetPartitionError::InvalidSlot { index, reason: "frame_order index out of range" });
             }
@@ -700,8 +700,10 @@ fn parse_one_slot(data: &[u8], total_len: u32, index: usize, desc: &[u8]) -> Res
             return Err(AssetPartitionError::InvalidSlot { index, reason: "delays_ms out of bounds" });
         }
         data[delays_off as usize..delays_end as usize]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect()
     };
 

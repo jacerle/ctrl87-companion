@@ -107,7 +107,7 @@ fn synthetic_fw113_update() -> Vec<u8> {
 
     // Key labels (96 × 24 = 2,304 bytes).
     let mut key_labels = vec![0u8; KEY_LABELS_LEN];
-    for (idx, chunk) in key_labels.chunks_exact_mut(24).enumerate() {
+    for (idx, chunk) in key_labels.as_chunks_mut::<24>().0.iter_mut().enumerate() {
         chunk[0] = u8::try_from(idx).expect("fits u8");
         chunk[23] = 0xA5;
     }
@@ -165,7 +165,7 @@ fn synthetic_fw113_flash(with_legacy_custom: bool) -> Vec<u8> {
         // Two append-log records in 0xFC000 (384 bytes each); extractor must pick the second (latest).
         flash[0xFC000..0xFC180].fill(0x11);
         let mut latest_pic = vec![0u8; 384];
-        for (i, chunk) in latest_pic.chunks_exact_mut(2).enumerate() {
+        for (i, chunk) in latest_pic.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let v = u16::try_from(0xF800 + (i & 0x1F)).expect("fits u16");
             chunk.copy_from_slice(&v.to_le_bytes());
         }

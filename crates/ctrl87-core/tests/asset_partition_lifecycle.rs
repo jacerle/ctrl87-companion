@@ -115,7 +115,7 @@ fn synthetic_fw113_update() -> Vec<u8> {
     write_at_linked(&mut image, 0x1304_8D20, &[0x77; 140]);
 
     let mut key_labels = vec![0u8; KEY_LABELS_LEN];
-    for (idx, chunk) in key_labels.chunks_exact_mut(24).enumerate() {
+    for (idx, chunk) in key_labels.as_chunks_mut::<24>().0.iter_mut().enumerate() {
         chunk[0] = u8::try_from(idx).expect("fits u8");
         chunk[23] = 0xA5;
     }

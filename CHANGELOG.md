@@ -3,6 +3,14 @@
 All notable user-facing changes to Ctrl87 Flasher are documented here.
 Each release section (`## [vX.Y.Z]`) is published automatically as the GitHub Release notes.
 
+## [v1.3.0] - 2026-12-12
+
+### Highlights
+
+- **Animation Speed Control:** Adjust the playback speed of any animated Display Slot directly from its detail page in the Asset Manager, non-destructively scaling frame delays while previewing live.
+- **Remembered Asset Library & File Pickers:** Ctrl87 Flasher now remembers your last opened Asset Library and file picker folders across sessions, and defaults the wallpaper colour-matching picker to your desktop wallpaper directory.
+- **Improved Keyboard Tab & Status Indicators:** Moved the Keyboard connection status card to the top of the Keyboard tab with clear status icons and visual highlighting for connected, disconnected, and ROM loader states. Removed the manual "Enter Loader" control and made "Leave Loader" appear automatically only when the keyboard is in ROM loader mode.
+
 ## [v1.2.0] - 2026-12-12
 
 ### Highlights

@@ -27,11 +27,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{CancelToken, Progress, Transport};
 use crate::asset_partition::{
-    AssetPartition, DisplaySlot, HEADER_LEN, KEY_LABELS_LEN, KeyLabelsData, LIGHTING_TABLES_LEN, LightingTablesData,
-    MAX_DISPLAY_SLOTS, MAX_SIZE, SLOT_TABLE_HEADER_LEN, SlotEncoding, slot_packed_bytes,
+    AssetPartition, DisplaySlot, FLAG_REACTIVE_SPEED, HEADER_LEN, KEY_LABELS_LEN, KeyLabelsData, LIGHTING_TABLES_LEN,
+    LightingTablesData, MAX_DISPLAY_SLOTS, MAX_SIZE, SLOT_TABLE_HEADER_LEN, SlotEncoding, slot_packed_bytes,
 };
 use crate::assets::extractor::{ExtractedStockAssets, ExtractorRegistry, SlotOrigin};
 use crate::assets::media::{MediaImportOptions, import_media};
+use crate::assets::recolor::{ColorOverride, dominant_color_of_slot_data, recolor_slot_frame_data};
 use crate::assets::write_file;
 use crate::flashmap::FLASH_SIZE;
 use crate::ops;
@@ -124,6 +125,9 @@ pub struct SlotEntry {
     /// Preserved source media and import settings for `Custom` slots (absent for stock/legacy slots).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import: Option<CustomImportMetadata>,
+    /// Optional non-destructive colour theme override (`Rgb565` and `Rgb888` slots only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_override: Option<ColorOverride>,
 }
 impl SlotEntry {
     /// Exact packed byte cost of this slot when enabled (24 B descriptor + pixel frames + optional order/delay tables).
@@ -134,6 +138,18 @@ impl SlotEntry {
             self.frame_order.len(),
             self.delays_ms.len(),
         )
+    }
+
+    /// Returns `true` if this slot has more than one playback frame (i.e. is an animation).
+    #[must_use]
+    pub fn is_animated(&self) -> bool {
+        self.frame_count > 1 || self.frame_order.len() > 1
+    }
+
+    /// Returns `true` if `FLAG_REACTIVE_SPEED` is enabled on this slot.
+    #[must_use]
+    pub const fn is_reactive_speed(&self) -> bool {
+        self.flags & FLAG_REACTIVE_SPEED != 0
     }
 }
 
@@ -317,6 +333,7 @@ impl AssetLibrary {
                 delays_ms: item.slot.delays_ms.clone(),
                 data_file: rel,
                 import: None,
+                color_override: None,
             });
         }
 
@@ -454,6 +471,7 @@ impl AssetLibrary {
                     delays_ms: item.slot.delays_ms.clone(),
                     data_file: rel,
                     import: None,
+                    color_override: None,
                 },
             );
         }
@@ -464,6 +482,7 @@ impl AssetLibrary {
                 slots.push(existing.clone());
             } else if let Some(mut refreshed) = extracted_by_id.remove(&existing.id) {
                 refreshed.enabled = existing.enabled;
+                refreshed.color_override = existing.color_override;
                 slots.push(refreshed);
             }
         }
@@ -521,11 +540,15 @@ impl AssetLibrary {
         Ok(Some(KeyLabelsData::from_bytes(&bytes)?))
     }
 
-    /// Loads one **Display Slot**'s binary frames from disk.
+    /// Loads one **Display Slot**'s binary frames from disk, applying any configured [`ColorOverride`] non-destructively.
     pub fn load_slot(&self, entry: &SlotEntry) -> Result<DisplaySlot> {
         let path = resolve_relative_path(&self.dir, &entry.data_file)?;
-        let frame_data = std::fs::read(&path)
+        let raw = std::fs::read(&path)
             .map_err(|source| Error::Io { context: format!("reading {}", path.display()), source })?;
+        let frame_data = match entry.color_override {
+            Some(cfg) => recolor_slot_frame_data(entry.encoding, &raw, cfg),
+            None => raw,
+        };
         Ok(DisplaySlot {
             encoding: entry.encoding,
             flags: entry.flags,
@@ -535,6 +558,14 @@ impl AssetLibrary {
             frame_order: entry.frame_order.clone(),
             delays_ms: entry.delays_ms.clone(),
         })
+    }
+
+    /// Estimates the untouched default base colour `[R, G, B]` of a **Display Slot** from its original stored frames.
+    #[must_use]
+    pub fn slot_default_color(&self, entry: &SlotEntry) -> Option<[u8; 3]> {
+        let path = resolve_relative_path(&self.dir, &entry.data_file).ok()?;
+        let raw = std::fs::read(&path).ok()?;
+        dominant_color_of_slot_data(entry.encoding, &raw)
     }
 
     /// Builds an in-memory [`AssetPartition`] containing this library's **Lighting Tables**, **Key Labels**, and all
@@ -651,6 +682,7 @@ impl AssetLibrary {
             delays_ms: imported.slot.delays_ms,
             data_file: data_rel,
             import: Some(CustomImportMetadata { source_file: source_rel, options }),
+            color_override: None,
         };
 
         self.manifest.slots.push(entry.clone());
@@ -694,6 +726,44 @@ impl AssetLibrary {
         let idx = self.find_slot_index(id)?;
         self.manifest.slots[idx].enabled = enabled;
         self.save_manifest()
+    }
+
+    /// Enables or disables typing-reactive speed (`FLAG_REACTIVE_SPEED`) on an animated **Display Slot**
+    /// and persists `manifest.json`.
+    pub fn set_slot_reactive_speed(&mut self, id: &str, reactive_speed: bool) -> Result<SlotEntry> {
+        let idx = self.find_slot_index(id)?;
+        let entry = &mut self.manifest.slots[idx];
+        if reactive_speed && !entry.is_animated() {
+            return Err(Error::Asset(format!(
+                "slot '{id}' is a static image; typing-reactive speed is only supported on animations"
+            )));
+        }
+        if reactive_speed {
+            entry.flags |= FLAG_REACTIVE_SPEED;
+        } else {
+            entry.flags &= !FLAG_REACTIVE_SPEED;
+        }
+        if let Some(meta) = &mut entry.import {
+            meta.options.reactive_speed = reactive_speed;
+        }
+        let updated = entry.clone();
+        self.save_manifest()?;
+        Ok(updated)
+    }
+
+    /// Sets or clears the non-destructive [`ColorOverride`] on a **Display Slot** and persists `manifest.json`.
+    pub fn set_slot_color_override(&mut self, id: &str, color_override: Option<ColorOverride>) -> Result<SlotEntry> {
+        let idx = self.find_slot_index(id)?;
+        let entry = &mut self.manifest.slots[idx];
+        if color_override.is_some() && entry.encoding == SlotEncoding::Mono {
+            return Err(Error::Asset(format!(
+                "slot '{id}' is monochrome (tinted live by keyboard display settings); colour override requires RGB565 or RGB888"
+            )));
+        }
+        entry.color_override = color_override;
+        let updated = entry.clone();
+        self.save_manifest()?;
+        Ok(updated)
     }
 
     /// Removes a **Display Slot** by `id`, deletes its binary frames (and preserved source media if custom),

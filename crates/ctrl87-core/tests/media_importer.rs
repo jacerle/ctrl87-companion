@@ -96,6 +96,7 @@ fn static_jpeg_supports_fit_letterboxing_and_center_crop() {
             filter: DownscaleFilter::Nearest,
             encoding: SlotEncoding::Rgb888,
             max_frames: None,
+            reactive_speed: false,
         },
     )
     .expect("import jpeg fit");
@@ -117,6 +118,7 @@ fn static_jpeg_supports_fit_letterboxing_and_center_crop() {
             filter: DownscaleFilter::Nearest,
             encoding: SlotEncoding::Rgb888,
             max_frames: None,
+            reactive_speed: false,
         },
     )
     .expect("import jpeg center crop");
@@ -150,6 +152,7 @@ fn nearest_and_smooth_downscale_filters_produce_distinct_results() {
             filter: DownscaleFilter::Nearest,
             encoding: SlotEncoding::Rgb888,
             max_frames: None,
+            reactive_speed: false,
         },
     )
     .expect("nearest");
@@ -166,6 +169,7 @@ fn nearest_and_smooth_downscale_filters_produce_distinct_results() {
             filter: DownscaleFilter::Smooth,
             encoding: SlotEncoding::Rgb888,
             max_frames: None,
+            reactive_speed: false,
         },
     )
     .expect("smooth");
@@ -468,6 +472,7 @@ fn portrait_geometry_and_slot_management_error_paths() {
             filter: DownscaleFilter::Nearest,
             encoding: SlotEncoding::Rgb888,
             max_frames: None,
+            reactive_speed: false,
         },
     )
     .expect("portrait fit");
@@ -483,6 +488,7 @@ fn portrait_geometry_and_slot_management_error_paths() {
             filter: DownscaleFilter::Nearest,
             encoding: SlotEncoding::Rgb888,
             max_frames: None,
+            reactive_speed: false,
         },
     )
     .expect("portrait crop");
@@ -503,4 +509,80 @@ fn portrait_geometry_and_slot_management_error_paths() {
     assert!(lib.update_slot_import_options("missing", MediaImportOptions::default()).is_err());
     assert_eq!(lib.manifest().slots.len(), 2);
     assert_eq!(lib.manifest().slots[1].id, s2.id);
+    assert!(lib.set_slot_reactive_speed(&s1.id, true).is_err(), "static slots reject reactive speed");
+}
+
+#[test]
+fn reactive_speed_flag_applies_to_animations_only_and_persists_in_library() {
+    use ctrl87_core::asset_partition::FLAG_REACTIVE_SPEED;
+
+    let mut static_img = RgbaImage::new(16, 12);
+    static_img.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
+    let static_png = encode_rgba_png(&static_img);
+
+    let imported_static = import_media(&static_png, MediaImportOptions { reactive_speed: true, ..Default::default() })
+        .expect("import static with reactive_speed");
+    assert_eq!(imported_static.slot.flags & FLAG_REACTIVE_SPEED, 0, "static images must not set FLAG_REACTIVE_SPEED");
+
+    let f1 = RasterImage::filled(16, 12, [255, 0, 0]);
+    let f2 = RasterImage::filled(16, 12, [180, 0, 0]);
+    let anim_gif = encode_gif(&[&f1, &f2], &[140, 140]).expect("encode gif");
+
+    let imported_anim = import_media(&anim_gif, MediaImportOptions { reactive_speed: true, ..Default::default() })
+        .expect("import anim with reactive_speed");
+    assert_eq!(imported_anim.slot.flags & FLAG_REACTIVE_SPEED, FLAG_REACTIVE_SPEED);
+
+    let tmp = TempDir::new("reactive-speed");
+    let mut lib = AssetLibrary::init_custom_only(&tmp.path().join("lib")).expect("init");
+    let slot = lib.import_media_bytes(&anim_gif, "Blood Drops", MediaImportOptions::default()).expect("import");
+    assert!(!slot.is_reactive_speed());
+    assert!(slot.is_animated());
+
+    let updated = lib.set_slot_reactive_speed(&slot.id, true).expect("enable reactive speed");
+    assert!(updated.is_reactive_speed());
+    assert!(updated.import.as_ref().expect("import meta").options.reactive_speed);
+
+    let reopened = AssetLibrary::open(lib.dir()).expect("reopen");
+    assert!(reopened.manifest().slots[0].is_reactive_speed());
+
+    let disabled = lib.set_slot_reactive_speed(&slot.id, false).expect("disable reactive speed");
+    assert!(!disabled.is_reactive_speed());
+    assert!(!disabled.import.as_ref().expect("import meta").options.reactive_speed);
+}
+
+#[test]
+fn color_override_is_non_destructive_and_resets_losslessly() {
+    use ctrl87_core::assets::recolor::{ColorOverride, RecolorMode};
+
+    let f1 = RasterImage::filled(16, 12, [220, 20, 20]);
+    let f2 = RasterImage::filled(16, 12, [140, 10, 10]);
+    let anim_gif = encode_gif(&[&f1, &f2], &[140, 140]).expect("encode gif");
+
+    let tmp = TempDir::new("color-override");
+    let mut lib = AssetLibrary::init_custom_only(&tmp.path().join("lib")).expect("init");
+    let slot = lib
+        .import_media_bytes(
+            &anim_gif,
+            "Blood Drops",
+            MediaImportOptions { encoding: SlotEncoding::Rgb888, ..Default::default() },
+        )
+        .expect("import");
+
+    let original_loaded = lib.load_slot(&slot).expect("load original");
+    let cyan_override = ColorOverride { target_rgb: [0, 220, 230], mode: RecolorMode::HueShift };
+    let updated = lib.set_slot_color_override(&slot.id, Some(cyan_override)).expect("set override");
+    assert_eq!(updated.color_override, Some(cyan_override));
+
+    let recolored_loaded = lib.load_slot(&updated).expect("load recolored");
+    assert_ne!(recolored_loaded.frame_data, original_loaded.frame_data);
+    let px = decode_rgb888(&recolored_loaded.frame_data[..576]).pixels[0][0];
+    assert!(px[1] > 150 && px[2] > 150 && px[0] < 60, "expected cyan pixel, got {px:?}");
+
+    // Persists across reopen and resets losslessly to exact original bytes.
+    let mut reopened = AssetLibrary::open(lib.dir()).expect("reopen");
+    assert_eq!(reopened.manifest().slots[0].color_override, Some(cyan_override));
+    let reset = reopened.set_slot_color_override(&slot.id, None).expect("reset override");
+    assert_eq!(reset.color_override, None);
+    let restored = reopened.load_slot(&reset).expect("load restored");
+    assert_eq!(restored.frame_data, original_loaded.frame_data);
 }

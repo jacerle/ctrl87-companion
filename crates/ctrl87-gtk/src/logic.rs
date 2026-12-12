@@ -506,12 +506,14 @@ pub fn import_options_from_controls(
     filter_idx: u32,
     encoding_idx: u32,
     max_frames_spin: f64,
+    reactive_speed: bool,
 ) -> MediaImportOptions {
     MediaImportOptions {
         scale_mode: index_to_scale_mode(scale_idx),
         filter: index_to_filter(filter_idx),
         encoding: index_to_encoding(encoding_idx),
         max_frames: spin_to_max_frames(max_frames_spin),
+        reactive_speed,
     }
 }
 
@@ -822,11 +824,12 @@ mod tests {
 
     #[test]
     fn import_options_round_trip_control_indices() {
-        let opts = import_options_from_controls(1, 1, 1, 24.0);
+        let opts = import_options_from_controls(1, 1, 1, 24.0, true);
         assert_eq!(opts.scale_mode, ScaleMode::CenterCrop);
         assert_eq!(opts.filter, DownscaleFilter::Nearest);
         assert_eq!(opts.encoding, SlotEncoding::Rgb888);
         assert_eq!(opts.max_frames, Some(24));
+        assert!(opts.reactive_speed);
 
         assert_eq!(scale_mode_to_index(opts.scale_mode), 1);
         assert_eq!(filter_to_index(opts.filter), 1);

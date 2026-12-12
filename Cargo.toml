@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/ctrl87-core", "crates/ctrl87-cli", "crates/ctrl87-gtk"]
 
 [workspace.package]
-version = "1.1.1"
+version = "1.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"

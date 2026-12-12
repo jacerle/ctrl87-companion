@@ -14,7 +14,7 @@ use image::imageops::{self, FilterType};
 use image::{AnimationDecoder, DynamicImage, ImageFormat, Rgb, RgbImage, RgbaImage};
 use serde::{Deserialize, Serialize};
 
-use crate::asset_partition::{DisplaySlot, SlotEncoding};
+use crate::asset_partition::{DisplaySlot, FLAG_REACTIVE_SPEED, SlotEncoding};
 use crate::assets::display::{COLS, ROWS};
 use crate::{Error, Result};
 
@@ -93,6 +93,9 @@ pub struct MediaImportOptions {
     /// Optional maximum number of frames to keep via even sampling (`None` = keep all frames).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_frames: Option<u16>,
+    /// Enable typing-reactive speedup (`FLAG_REACTIVE_SPEED`, animations only).
+    #[serde(default)]
+    pub reactive_speed: bool,
 }
 
 impl Default for MediaImportOptions {
@@ -102,6 +105,7 @@ impl Default for MediaImportOptions {
             filter: DownscaleFilter::Smooth,
             encoding: SlotEncoding::Rgb565,
             max_frames: None,
+            reactive_speed: false,
         }
     }
 }
@@ -181,9 +185,10 @@ pub fn import_media(bytes: &[u8], options: MediaImportOptions) -> Result<Importe
         if delays.iter().all(|&d| d == first) { (first, Vec::new()) } else { (first, delays) }
     };
 
+    let flags = if options.reactive_speed && frame_count > 1 { FLAG_REACTIVE_SPEED } else { 0 };
     let slot = DisplaySlot {
         encoding: options.encoding,
-        flags: 0,
+        flags,
         frame_count,
         default_delay_ms,
         frame_data,

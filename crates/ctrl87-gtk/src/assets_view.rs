@@ -1,5 +1,6 @@
-//! Standalone **Asset Manager** page for managing a local **Asset Library**, live `16 × 12` previews,
-//! custom media import options, Bank B budget tracking, and Bank B-only flashing.
+//! Standalone **Asset Manager** page for managing a local **Asset Library**, drag-to-reorder Display Slots,
+//! a per-slot detail sub-page with live `16 × 12` preview, typing-reactive speed & custom import options,
+//! Bank B budget tracking, and Bank B-only flashing.
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -8,14 +9,19 @@ use std::time::Duration;
 
 use ctrl87_core::Error;
 use ctrl87_core::asset_library::{AssetLibrary, ExtractResult, ExtractionStatus};
+use ctrl87_core::asset_partition::SlotEncoding;
 use ctrl87_core::assets::display::{COLS, ROWS};
 use ctrl87_core::assets::extractor::ExtractorRegistry;
 use ctrl87_core::assets::media::MediaImportOptions;
-use gtk4::{gio, glib};
+use ctrl87_core::assets::recolor::{ColorOverride, RecolorMode, extract_wallpaper_accent_file};
+use gtk4::{gdk, gio, glib};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::logic::{self, BudgetDisplay, PreviewAnimation};
+
+const PAGE_TAG_LIST: &str = "list";
+const PAGE_TAG_DETAIL: &str = "detail";
 
 /// Callbacks from the Asset Manager back to the main window.
 pub struct AssetManagerCallbacks {
@@ -31,8 +37,9 @@ pub struct AssetManagerCallbacks {
 
 /// Controller and widget handles for the standalone **Asset Manager** tab.
 pub struct AssetManager {
-    /// Root widget added to the main `adw::ViewStack`.
-    pub root: adw::PreferencesPage,
+    /// Root navigation view added to the main `adw::ViewStack`.
+    pub root: adw::NavigationView,
+    detail_page: adw::NavigationPage,
     window: adw::ApplicationWindow,
     callbacks: AssetManagerCallbacks,
     library: RefCell<Option<AssetLibrary>>,
@@ -56,11 +63,22 @@ pub struct AssetManager {
     slot_list: gtk4::ListBox,
     empty_slots_label: gtk4::Label,
 
-    // Live 16x12 preview widgets
+    // Detail sub-page widgets: live 16x12 preview
     preview_area: gtk4::DrawingArea,
     preview_caption: gtk4::Label,
 
-    // Custom slot import option controls
+    // Detail sub-page widgets: animation behaviour
+    playback_group: adw::PreferencesGroup,
+    reactive_speed_switch: adw::SwitchRow,
+
+    // Detail sub-page widgets: colour theme override
+    color_group: adw::PreferencesGroup,
+    color_row: adw::ActionRow,
+    color_button: gtk4::ColorDialogButton,
+    reset_color_btn: gtk4::Button,
+    recolor_mode_combo: adw::ComboRow,
+
+    // Detail sub-page widgets: custom slot import option controls
     options_group: adw::PreferencesGroup,
     scale_combo: adw::ComboRow,
     filter_combo: adw::ComboRow,
@@ -69,7 +87,7 @@ pub struct AssetManager {
 }
 
 impl AssetManager {
-    /// Builds the **Asset Manager** page and wires all widget signals.
+    /// Builds the **Asset Manager** navigation view and wires all widget signals.
     #[allow(clippy::too_many_lines)]
     pub fn new(window: adw::ApplicationWindow, callbacks: AssetManagerCallbacks) -> Rc<Self> {
         // --- Library group ---
@@ -155,12 +173,15 @@ impl AssetManager {
             .build();
         let slots_group = adw::PreferencesGroup::builder()
             .title("Display Slots")
-            .description("Enabled slots are packed in this order. Toggle, reorder, remove, or select a slot to preview and customize.")
+            .description(
+                "Enabled slots are packed in this order. Drag the handle on the left to reorder, \
+                 or select a slot to preview and configure.",
+            )
             .header_suffix(&add_media_btn)
             .build();
 
         let slot_list =
-            gtk4::ListBox::builder().selection_mode(gtk4::SelectionMode::Single).css_classes(["boxed-list"]).build();
+            gtk4::ListBox::builder().selection_mode(gtk4::SelectionMode::None).css_classes(["boxed-list"]).build();
         let empty_slots_label = gtk4::Label::builder()
             .label("Open or create an Asset Library to manage Display Slots.")
             .margin_top(16)
@@ -170,7 +191,14 @@ impl AssetManager {
         slot_list.set_placeholder(Some(&empty_slots_label));
         slots_group.add(&slot_list);
 
-        // --- Live 16 × 12 Preview group ---
+        let list_prefs = adw::PreferencesPage::new();
+        list_prefs.add(&library_group);
+        list_prefs.add(&budget_group);
+        list_prefs.add(&slots_group);
+
+        let list_page = adw::NavigationPage::builder().tag(PAGE_TAG_LIST).title("Assets").child(&list_prefs).build();
+
+        // --- Detail sub-page: Live 16 × 12 Preview group ---
         let preview_area = gtk4::DrawingArea::builder()
             .content_width(320)
             .content_height(240)
@@ -178,7 +206,7 @@ impl AssetManager {
             .halign(gtk4::Align::Center)
             .build();
         let preview_caption = gtk4::Label::builder()
-            .label("Select a Display Slot to preview at 16 × 12")
+            .label("16 × 12 LED Matrix Preview")
             .halign(gtk4::Align::Center)
             .css_classes(["dim-label"])
             .build();
@@ -197,7 +225,67 @@ impl AssetManager {
         let preview_group = adw::PreferencesGroup::builder().title("Live 16 × 12 Preview").build();
         preview_group.add(&preview_frame);
 
-        // --- Custom Slot Import Options group ---
+        // --- Detail sub-page: Animation Behaviour group (animations only) ---
+        let reactive_speed_switch = adw::SwitchRow::builder()
+            .title("Typing-Reactive Speed")
+            .subtitle(
+                "Plays faster the faster you type, similar to the stock Code Rain animation. \
+                 Key labels are hidden while active.",
+            )
+            .build();
+        let playback_group = adw::PreferencesGroup::builder().title("Animation Behaviour").visible(false).build();
+        playback_group.add(&reactive_speed_switch);
+
+        // --- Detail sub-page: Colour Theme group (RGB565 / RGB888 slots) ---
+        let color_dialog = gtk4::ColorDialog::builder().title("Choose Base Colour").with_alpha(false).build();
+        let color_button = gtk4::ColorDialogButton::builder()
+            .dialog(&color_dialog)
+            .valign(gtk4::Align::Center)
+            .tooltip_text("Pick a base colour for this Display Slot")
+            .build();
+        let reset_color_btn = gtk4::Button::builder()
+            .label("Reset")
+            .valign(gtk4::Align::Center)
+            .tooltip_text("Reset to default colours")
+            .sensitive(false)
+            .build();
+        let color_controls = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        color_controls.append(&color_button);
+        color_controls.append(&reset_color_btn);
+
+        let color_row = adw::ActionRow::builder().title("Base Colour").subtitle("Default colours").build();
+        color_row.add_suffix(&color_controls);
+
+        let recolor_mode_model =
+            gtk4::StringList::new(&["Hue Shift (preserve multi-colour harmony)", "Tint (uniform colour theme)"]);
+        let recolor_mode_combo = adw::ComboRow::builder()
+            .title("Recolour Mode")
+            .subtitle("Hue Shift keeps relative colour contrast; Tint recolours all pixels to one hue")
+            .model(&recolor_mode_model)
+            .visible(false)
+            .build();
+
+        let wallpaper_btn = gtk4::Button::builder()
+            .label("Choose Wallpaper…")
+            .valign(gtk4::Align::Center)
+            .tooltip_text("Extract a vibrant accent colour from a wallpaper image")
+            .build();
+        let wallpaper_row = adw::ActionRow::builder()
+            .title("Match Wallpaper")
+            .subtitle("Extract a vibrant accent colour from your wallpaper image (PNG, JPEG, GIF)")
+            .build();
+        wallpaper_row.add_suffix(&wallpaper_btn);
+
+        let color_group = adw::PreferencesGroup::builder()
+            .title("Colour Theme")
+            .description("Non-destructively shift colours to match a custom hue or your desktop wallpaper.")
+            .visible(false)
+            .build();
+        color_group.add(&color_row);
+        color_group.add(&recolor_mode_combo);
+        color_group.add(&wallpaper_row);
+
+        // --- Detail sub-page: Custom Slot Import Options group ---
         let scale_model = gtk4::StringList::new(&["Fit (letterbox)", "Center-Crop (fill 16 × 12)"]);
         let scale_combo = adw::ComboRow::builder()
             .title("Scaling Mode")
@@ -229,8 +317,8 @@ impl AssetManager {
             .build();
 
         let options_group = adw::PreferencesGroup::builder()
-            .title("Custom Slot Import Options")
-            .description("Select a custom Display Slot to adjust fit/crop, scaling filter, encoding, or frame count.")
+            .title("Custom Import Options")
+            .description("Adjust fit/crop, scaling filter, encoding, or frame count from the preserved original media.")
             .visible(false)
             .build();
         options_group.add(&scale_combo);
@@ -238,15 +326,42 @@ impl AssetManager {
         options_group.add(&encoding_combo);
         options_group.add(&max_frames_spin);
 
-        let root = adw::PreferencesPage::new();
-        root.add(&library_group);
-        root.add(&budget_group);
-        root.add(&slots_group);
-        root.add(&preview_group);
-        root.add(&options_group);
+        // --- Detail sub-page: Removal group ---
+        let remove_slot_btn = gtk4::Button::builder()
+            .label("Remove")
+            .css_classes(["destructive-action"])
+            .valign(gtk4::Align::Center)
+            .build();
+        let remove_row = adw::ActionRow::builder()
+            .title("Remove Display Slot")
+            .subtitle("Permanently removes this Display Slot from the local Asset Library")
+            .build();
+        remove_row.add_suffix(&remove_slot_btn);
+        let danger_group = adw::PreferencesGroup::new();
+        danger_group.add(&remove_row);
+
+        let detail_prefs = adw::PreferencesPage::new();
+        detail_prefs.add(&preview_group);
+        detail_prefs.add(&playback_group);
+        detail_prefs.add(&color_group);
+        detail_prefs.add(&options_group);
+        detail_prefs.add(&danger_group);
+
+        let detail_header =
+            adw::HeaderBar::builder().show_start_title_buttons(false).show_end_title_buttons(false).build();
+        let detail_toolbar = adw::ToolbarView::new();
+        detail_toolbar.add_top_bar(&detail_header);
+        detail_toolbar.set_content(Some(&detail_prefs));
+
+        let detail_page =
+            adw::NavigationPage::builder().tag(PAGE_TAG_DETAIL).title("Display Slot").child(&detail_toolbar).build();
+
+        let root = adw::NavigationView::new();
+        root.add(&list_page);
 
         let mgr = Rc::new(Self {
             root,
+            detail_page,
             window,
             callbacks,
             library: RefCell::new(None),
@@ -261,10 +376,17 @@ impl AssetManager {
             budget_bar,
             budget_warning_label,
             flash_bank_b_btn: flash_bank_b_btn.clone(),
-            slot_list: slot_list.clone(),
+            slot_list,
             empty_slots_label,
-            preview_area: preview_area.clone(),
+            preview_area,
             preview_caption,
+            playback_group,
+            reactive_speed_switch: reactive_speed_switch.clone(),
+            color_group,
+            color_row,
+            color_button: color_button.clone(),
+            reset_color_btn: reset_color_btn.clone(),
+            recolor_mode_combo: recolor_mode_combo.clone(),
             options_group,
             scale_combo: scale_combo.clone(),
             filter_combo: filter_combo.clone(),
@@ -279,11 +401,16 @@ impl AssetManager {
             &extract_stock_btn,
             &add_media_btn,
             &flash_bank_b_btn,
-            &slot_list,
+            &reactive_speed_switch,
+            &color_button,
+            &reset_color_btn,
+            &recolor_mode_combo,
+            &wallpaper_btn,
             &scale_combo,
             &filter_combo,
             &encoding_combo,
             &max_frames_spin,
+            &remove_slot_btn,
         );
 
         mgr
@@ -294,9 +421,7 @@ impl AssetManager {
         match AssetLibrary::open(dir) {
             Ok(lib) => {
                 *self.library.borrow_mut() = Some(lib);
-                let first_id =
-                    self.library.borrow().as_ref().and_then(|l| l.manifest().slots.first().map(|s| s.id.clone()));
-                *self.selected_slot_id.borrow_mut() = first_id;
+                self.close_slot_detail();
                 self.refresh_all();
                 (self.callbacks.toast)(&format!("Opened Asset Library: {}", dir.display()));
             }
@@ -365,12 +490,25 @@ impl AssetManager {
         extract_stock_btn: &gtk4::Button,
         add_media_btn: &gtk4::Button,
         flash_bank_b_btn: &gtk4::Button,
-        slot_list: &gtk4::ListBox,
+        reactive_speed_switch: &adw::SwitchRow,
+        color_button: &gtk4::ColorDialogButton,
+        reset_color_btn: &gtk4::Button,
+        recolor_mode_combo: &adw::ComboRow,
+        wallpaper_btn: &gtk4::Button,
         scale_combo: &adw::ComboRow,
         filter_combo: &adw::ComboRow,
         encoding_combo: &adw::ComboRow,
         max_frames_spin: &adw::SpinRow,
+        remove_slot_btn: &gtk4::Button,
     ) {
+        let mgr = Rc::clone(self);
+        self.root.connect_popped(move |_, page| {
+            if page.tag().as_deref() == Some(PAGE_TAG_DETAIL) {
+                mgr.stop_preview_animation();
+                *mgr.selected_slot_id.borrow_mut() = None;
+            }
+        });
+
         let mgr = Rc::clone(self);
         open_lib_btn.connect_clicked(move |_| {
             let dialog = gtk4::FileDialog::builder().title("Open Asset Library Folder").build();
@@ -395,7 +533,7 @@ impl AssetManager {
                     match AssetLibrary::init_custom_only(&dir) {
                         Ok(lib) => {
                             *mgr2.library.borrow_mut() = Some(lib);
-                            *mgr2.selected_slot_id.borrow_mut() = None;
+                            mgr2.close_slot_detail();
                             mgr2.refresh_all();
                             (mgr2.callbacks.toast)(&format!("Created Asset Library in {}", dir.display()));
                         }
@@ -466,13 +604,40 @@ impl AssetManager {
         });
 
         let mgr = Rc::clone(self);
-        slot_list.connect_row_selected(move |_, row| {
-            let new_id = row.and_then(|r| {
-                let idx = usize::try_from(r.index()).ok()?;
-                mgr.library.borrow().as_ref()?.manifest().slots.get(idx).map(|s| s.id.clone())
+        reactive_speed_switch.connect_active_notify(move |_| mgr.apply_reactive_speed_from_ui());
+
+        let mgr = Rc::clone(self);
+        color_button.connect_rgba_notify(move |_| mgr.apply_color_override_from_ui());
+        let mgr = Rc::clone(self);
+        recolor_mode_combo.connect_selected_notify(move |_| mgr.apply_color_override_from_ui());
+        let mgr = Rc::clone(self);
+        reset_color_btn.connect_clicked(move |_| mgr.reset_color_override());
+        let mgr = Rc::clone(self);
+        wallpaper_btn.connect_clicked(move |_| {
+            let filter = gtk4::FileFilter::new();
+            filter.set_name(Some("Wallpaper Images (PNG, JPEG, GIF)"));
+            for mime in ["image/png", "image/jpeg", "image/gif"] {
+                filter.add_mime_type(mime);
+            }
+            for pat in ["*.png", "*.PNG", "*.jpg", "*.JPG", "*.jpeg", "*.JPEG", "*.gif", "*.GIF"] {
+                filter.add_pattern(pat);
+            }
+            let filters = gio::ListStore::new::<gtk4::FileFilter>();
+            filters.append(&filter);
+
+            let dialog = gtk4::FileDialog::builder()
+                .title("Choose Wallpaper Image")
+                .filters(&filters)
+                .default_filter(&filter)
+                .build();
+            let mgr2 = Rc::clone(&mgr);
+            dialog.open(Some(&mgr.window), gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(path) = file.path()
+                {
+                    mgr2.apply_wallpaper_accent_from_path(&path);
+                }
             });
-            *mgr.selected_slot_id.borrow_mut() = new_id;
-            mgr.refresh_selected_slot();
         });
 
         let mgr = Rc::clone(self);
@@ -483,6 +648,31 @@ impl AssetManager {
         encoding_combo.connect_selected_notify(move |_| mgr.apply_import_options_from_ui());
         let mgr = Rc::clone(self);
         max_frames_spin.connect_value_notify(move |_| mgr.apply_import_options_from_ui());
+
+        let mgr = Rc::clone(self);
+        remove_slot_btn.connect_clicked(move |_| mgr.remove_selected_slot());
+    }
+
+    fn open_slot_detail(self: &Rc<Self>, slot_id: String) {
+        *self.selected_slot_id.borrow_mut() = Some(slot_id);
+        self.refresh_selected_slot();
+        if self.root.visible_page().as_ref() != Some(&self.detail_page) {
+            self.root.push(&self.detail_page);
+        }
+    }
+
+    fn close_slot_detail(self: &Rc<Self>) {
+        self.stop_preview_animation();
+        *self.selected_slot_id.borrow_mut() = None;
+        if self.root.visible_page().as_ref() == Some(&self.detail_page) {
+            self.root.pop_to_tag(PAGE_TAG_LIST);
+        }
+    }
+
+    fn stop_preview_animation(&self) {
+        let generation = self.anim_gen.get().wrapping_add(1);
+        self.anim_gen.set(generation);
+        *self.animation.borrow_mut() = None;
     }
 
     fn extract_from_stock_file(self: &Rc<Self>, source_path: &Path) {
@@ -520,9 +710,8 @@ impl AssetManager {
                 {
                     match AssetLibrary::extract_from_file(&dir, &source_owned, &registry) {
                         Ok(ExtractResult::Extracted { library, .. }) => {
-                            let first_id = library.manifest().slots.first().map(|s| s.id.clone());
                             *mgr.library.borrow_mut() = Some(library);
-                            *mgr.selected_slot_id.borrow_mut() = first_id;
+                            mgr.close_slot_detail();
                             mgr.refresh_all();
                             (mgr.callbacks.toast)(&format!("Extracted stock assets into {}", dir.display()));
                         }
@@ -546,11 +735,35 @@ impl AssetManager {
         };
         match res {
             Ok(entry) => {
-                *self.selected_slot_id.borrow_mut() = Some(entry.id.clone());
                 self.refresh_all();
                 (self.callbacks.toast)(&format!("Imported \"{}\" ({} frame(s))", entry.name, entry.frame_count));
+                self.open_slot_detail(entry.id);
             }
             Err(e) => (self.callbacks.show_error)(&e),
+        }
+    }
+
+    fn apply_reactive_speed_from_ui(self: &Rc<Self>) {
+        if self.updating_controls.get() {
+            return;
+        }
+        let Some(slot_id) = self.selected_slot_id.borrow().clone() else {
+            return;
+        };
+        let active = self.reactive_speed_switch.is_active();
+        let res = {
+            let mut guard = self.library.borrow_mut();
+            guard.as_mut().map(|lib| lib.set_slot_reactive_speed(&slot_id, active))
+        };
+        match res {
+            Some(Ok(_)) => {
+                self.refresh_slot_list();
+            }
+            Some(Err(e)) => {
+                (self.callbacks.show_error)(&e);
+                self.refresh_selected_slot();
+            }
+            None => {}
         }
     }
 
@@ -566,6 +779,7 @@ impl AssetManager {
             self.filter_combo.selected(),
             self.encoding_combo.selected(),
             self.max_frames_spin.value(),
+            self.reactive_speed_switch.is_active(),
         );
         let res = {
             let mut guard = self.library.borrow_mut();
@@ -587,11 +801,107 @@ impl AssetManager {
         }
     }
 
+    fn apply_color_override_from_ui(self: &Rc<Self>) {
+        if self.updating_controls.get() {
+            return;
+        }
+        let Some(slot_id) = self.selected_slot_id.borrow().clone() else {
+            return;
+        };
+        let rgba = self.color_button.rgba();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let target_rgb = [
+            (rgba.red() * 255.0).round().clamp(0.0, 255.0) as u8,
+            (rgba.green() * 255.0).round().clamp(0.0, 255.0) as u8,
+            (rgba.blue() * 255.0).round().clamp(0.0, 255.0) as u8,
+        ];
+        let mode = if self.recolor_mode_combo.selected() == 1 { RecolorMode::Tint } else { RecolorMode::HueShift };
+        let cfg = ColorOverride { target_rgb, mode };
+        let res = {
+            let mut guard = self.library.borrow_mut();
+            guard.as_mut().map(|lib| lib.set_slot_color_override(&slot_id, Some(cfg)))
+        };
+        match res {
+            Some(Ok(_)) => self.refresh_selected_slot(),
+            Some(Err(e)) => {
+                (self.callbacks.show_error)(&e);
+                self.refresh_selected_slot();
+            }
+            None => {}
+        }
+    }
+
+    fn reset_color_override(self: &Rc<Self>) {
+        let Some(slot_id) = self.selected_slot_id.borrow().clone() else {
+            return;
+        };
+        let res = {
+            let mut guard = self.library.borrow_mut();
+            guard.as_mut().map(|lib| lib.set_slot_color_override(&slot_id, None))
+        };
+        match res {
+            Some(Ok(_)) => {
+                self.refresh_selected_slot();
+                (self.callbacks.toast)("Reset to default colours");
+            }
+            Some(Err(e)) => (self.callbacks.show_error)(&e),
+            None => {}
+        }
+    }
+
+    fn apply_wallpaper_accent_from_path(self: &Rc<Self>, path: &Path) {
+        let Some(slot_id) = self.selected_slot_id.borrow().clone() else {
+            return;
+        };
+        let accent = match extract_wallpaper_accent_file(path) {
+            Ok(rgb) => rgb,
+            Err(e) => {
+                (self.callbacks.show_error)(&e);
+                return;
+            }
+        };
+        let mode = if self.recolor_mode_combo.selected() == 1 { RecolorMode::Tint } else { RecolorMode::HueShift };
+        let cfg = ColorOverride { target_rgb: accent, mode };
+        let res = {
+            let mut guard = self.library.borrow_mut();
+            guard.as_mut().map(|lib| lib.set_slot_color_override(&slot_id, Some(cfg)))
+        };
+        match res {
+            Some(Ok(_)) => {
+                self.refresh_selected_slot();
+                (self.callbacks.toast)(&format!("Matched wallpaper accent {}", cfg.hex()));
+            }
+            Some(Err(e)) => (self.callbacks.show_error)(&e),
+            None => {}
+        }
+    }
+
+    fn remove_selected_slot(self: &Rc<Self>) {
+        let Some(slot_id) = self.selected_slot_id.borrow().clone() else {
+            return;
+        };
+        let res = {
+            let mut guard = self.library.borrow_mut();
+            guard.as_mut().map(|lib| lib.remove_slot(&slot_id))
+        };
+        match res {
+            Some(Ok(removed)) => {
+                self.close_slot_detail();
+                self.refresh_all();
+                (self.callbacks.toast)(&format!("Removed \"{}\"", removed.name));
+            }
+            Some(Err(e)) => (self.callbacks.show_error)(&e),
+            None => {}
+        }
+    }
+
     fn refresh_all(self: &Rc<Self>) {
         self.refresh_header();
         self.refresh_slot_list();
         self.refresh_budget();
-        self.refresh_selected_slot();
+        if self.selected_slot_id.borrow().is_some() {
+            self.refresh_selected_slot();
+        }
     }
 
     fn refresh_header(self: &Rc<Self>) {
@@ -641,7 +951,6 @@ impl AssetManager {
         self.flash_bank_b_btn.set_sensitive(display.can_flash && !busy);
     }
 
-    #[allow(clippy::too_many_lines)]
     fn refresh_slot_list(self: &Rc<Self>) {
         while let Some(child) = self.slot_list.first_child() {
             self.slot_list.remove(&child);
@@ -655,10 +964,6 @@ impl AssetManager {
             lib.manifest().slots.clone()
         };
 
-        let total = slots.len();
-        let selected_id = self.selected_slot_id.borrow().clone();
-        let mut row_to_select: Option<gtk4::ListBoxRow> = None;
-
         for (idx, entry) in slots.iter().enumerate() {
             let row = adw::ActionRow::builder()
                 .title(glib::markup_escape_text(&entry.name))
@@ -666,6 +971,56 @@ impl AssetManager {
                 .activatable(true)
                 .build();
 
+            // Left prefix: drag handle for click-and-drag reordering.
+            let drag_handle = gtk4::Image::builder()
+                .icon_name("list-drag-handle-symbolic")
+                .css_classes(["dim-label"])
+                .valign(gtk4::Align::Center)
+                .tooltip_text("Drag to reorder")
+                .build();
+            drag_handle.set_cursor_from_name(Some("grab"));
+
+            let drag_source = gtk4::DragSource::builder().actions(gdk::DragAction::MOVE).build();
+            let id_drag = entry.id.clone();
+            drag_source.connect_prepare(move |_, _, _| Some(gdk::ContentProvider::for_value(&id_drag.to_value())));
+            let row_for_icon = row.clone();
+            drag_source.connect_drag_begin(move |src, _| {
+                let paintable = gtk4::WidgetPaintable::new(Some(&row_for_icon));
+                src.set_icon(Some(&paintable), 0, 0);
+            });
+            drag_handle.add_controller(drag_source);
+            row.add_prefix(&drag_handle);
+
+            // Drop target on the row to receive reordered slots.
+            let drop_target = gtk4::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
+            let mgr_drop = Rc::clone(self);
+            let target_id = entry.id.clone();
+            drop_target.connect_drop(move |_, value, _, _| {
+                let Ok(dragged_id) = value.get::<String>() else {
+                    return false;
+                };
+                if dragged_id == target_id {
+                    return false;
+                }
+                let res = {
+                    let mut guard = mgr_drop.library.borrow_mut();
+                    guard.as_mut().map(|lib| lib.move_slot(&dragged_id, idx))
+                };
+                match res {
+                    Some(Ok(())) => {
+                        mgr_drop.refresh_all();
+                        true
+                    }
+                    Some(Err(e)) => {
+                        (mgr_drop.callbacks.show_error)(&e);
+                        false
+                    }
+                    None => false,
+                }
+            });
+            row.add_controller(drop_target);
+
+            // Right suffix: enable switch + sub-page navigation chevron.
             let enable_switch = gtk4::Switch::builder()
                 .active(entry.enabled)
                 .valign(gtk4::Align::Center)
@@ -687,101 +1042,24 @@ impl AssetManager {
                 }
             });
 
-            let up_btn = gtk4::Button::builder()
-                .icon_name("go-up-symbolic")
-                .tooltip_text("Move slot up")
-                .css_classes(["flat"])
-                .valign(gtk4::Align::Center)
-                .sensitive(idx > 0)
-                .build();
-            let mgr_up = Rc::clone(self);
-            let id_up = entry.id.clone();
-            up_btn.connect_clicked(move |_| {
-                if idx == 0 {
-                    return;
-                }
-                let res = {
-                    let mut guard = mgr_up.library.borrow_mut();
-                    guard.as_mut().map(|lib| lib.move_slot(&id_up, idx - 1))
-                };
-                match res {
-                    Some(Ok(())) => mgr_up.refresh_all(),
-                    Some(Err(e)) => (mgr_up.callbacks.show_error)(&e),
-                    None => {}
-                }
-            });
-
-            let down_btn = gtk4::Button::builder()
-                .icon_name("go-down-symbolic")
-                .tooltip_text("Move slot down")
-                .css_classes(["flat"])
-                .valign(gtk4::Align::Center)
-                .sensitive(idx + 1 < total)
-                .build();
-            let mgr_down = Rc::clone(self);
-            let id_down = entry.id.clone();
-            down_btn.connect_clicked(move |_| {
-                if idx + 1 >= total {
-                    return;
-                }
-                let res = {
-                    let mut guard = mgr_down.library.borrow_mut();
-                    guard.as_mut().map(|lib| lib.move_slot(&id_down, idx + 1))
-                };
-                match res {
-                    Some(Ok(())) => mgr_down.refresh_all(),
-                    Some(Err(e)) => (mgr_down.callbacks.show_error)(&e),
-                    None => {}
-                }
-            });
-
-            let remove_btn = gtk4::Button::builder()
-                .icon_name("user-trash-symbolic")
-                .tooltip_text("Remove Display Slot")
-                .css_classes(["flat", "destructive-action"])
+            let chevron = gtk4::Image::builder()
+                .icon_name("go-next-symbolic")
+                .css_classes(["dim-label"])
                 .valign(gtk4::Align::Center)
                 .build();
-            let mgr_rm = Rc::clone(self);
-            let id_rm = entry.id.clone();
-            remove_btn.connect_clicked(move |_| {
-                let res = {
-                    let mut guard = mgr_rm.library.borrow_mut();
-                    guard.as_mut().map(|lib| lib.remove_slot(&id_rm))
-                };
-                match res {
-                    Some(Ok(removed)) => {
-                        if mgr_rm.selected_slot_id.borrow().as_deref() == Some(id_rm.as_str()) {
-                            let next = mgr_rm
-                                .library
-                                .borrow()
-                                .as_ref()
-                                .and_then(|l| l.manifest().slots.first().map(|s| s.id.clone()));
-                            *mgr_rm.selected_slot_id.borrow_mut() = next;
-                        }
-                        mgr_rm.refresh_all();
-                        (mgr_rm.callbacks.toast)(&format!("Removed \"{}\"", removed.name));
-                    }
-                    Some(Err(e)) => (mgr_rm.callbacks.show_error)(&e),
-                    None => {}
-                }
+
+            let suffix = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            suffix.append(&enable_switch);
+            suffix.append(&chevron);
+            row.add_suffix(&suffix);
+
+            let mgr_open = Rc::clone(self);
+            let id_open = entry.id.clone();
+            row.connect_activated(move |_| {
+                mgr_open.open_slot_detail(id_open.clone());
             });
 
-            let controls = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-            controls.append(&enable_switch);
-            controls.append(&up_btn);
-            controls.append(&down_btn);
-            controls.append(&remove_btn);
-            row.add_suffix(&controls);
-
-            let lb_row: gtk4::ListBoxRow = row.upcast();
-            if selected_id.as_deref() == Some(entry.id.as_str()) {
-                row_to_select = Some(lb_row.clone());
-            }
-            self.slot_list.append(&lb_row);
-        }
-
-        if let Some(row) = row_to_select {
-            self.slot_list.select_row(Some(&row));
+            self.slot_list.append(&row);
         }
     }
 
@@ -797,39 +1075,72 @@ impl AssetManager {
                 let id = selected_id.as_deref()?;
                 let entry = lib.manifest().slots.iter().find(|s| s.id == id)?.clone();
                 let slot = lib.load_slot(&entry).ok()?;
-                Some((entry, slot))
+                let default_rgb = lib.slot_default_color(&entry);
+                Some((entry, slot, default_rgb))
             })
         };
 
-        let Some((entry, slot)) = loaded else {
+        let Some((entry, slot, default_rgb)) = loaded else {
             *self.animation.borrow_mut() = None;
-            self.preview_caption.set_label("Select a Display Slot to preview at 16 × 12");
+            self.detail_page.set_title("Display Slot");
+            self.preview_caption.set_label("No preview");
             self.preview_area.queue_draw();
+            self.playback_group.set_visible(false);
+            self.color_group.set_visible(false);
             self.options_group.set_visible(false);
             return;
         };
 
-        // Populate custom import options if this is a Custom slot.
+        self.detail_page.set_title(&entry.name);
+
+        // Populate controls without firing change handlers.
+        self.updating_controls.set(true);
+        let is_animated = entry.is_animated();
+        self.reactive_speed_switch.set_active(entry.is_reactive_speed());
+        self.playback_group.set_visible(is_animated);
+
+        let supports_color = entry.encoding != SlotEncoding::Mono;
+        self.color_group.set_visible(supports_color);
+        if supports_color {
+            let display_rgb = entry.color_override.map(|c| c.target_rgb).or(default_rgb).unwrap_or([220, 40, 40]);
+            self.color_button.set_rgba(&gdk::RGBA::new(
+                f32::from(display_rgb[0]) / 255.0,
+                f32::from(display_rgb[1]) / 255.0,
+                f32::from(display_rgb[2]) / 255.0,
+                1.0,
+            ));
+            if let Some(cfg) = entry.color_override {
+                self.color_row.set_subtitle(&format!("Custom base colour ({})", cfg.hex()));
+                self.reset_color_btn.set_sensitive(true);
+                self.recolor_mode_combo.set_selected(u32::from(cfg.mode == RecolorMode::Tint));
+                self.recolor_mode_combo.set_visible(true);
+            } else {
+                self.color_row.set_subtitle("Default colours");
+                self.reset_color_btn.set_sensitive(false);
+                self.recolor_mode_combo.set_selected(0);
+                self.recolor_mode_combo.set_visible(false);
+            }
+        }
+
         if let Some(import_meta) = &entry.import {
-            self.updating_controls.set(true);
             self.scale_combo.set_selected(logic::scale_mode_to_index(import_meta.options.scale_mode));
             self.filter_combo.set_selected(logic::filter_to_index(import_meta.options.filter));
             self.encoding_combo.set_selected(logic::encoding_to_index(import_meta.options.encoding));
             self.max_frames_spin.set_value(logic::max_frames_to_spin(import_meta.options.max_frames));
-            self.updating_controls.set(false);
             self.options_group.set_visible(true);
         } else {
             self.options_group.set_visible(false);
         }
+        self.updating_controls.set(false);
 
         let anim = PreviewAnimation::from_slot(&slot);
-        let is_animated = anim.is_animated();
+        let anim_plays = anim.is_animated();
         let initial_delay = anim.current_delay_ms();
         self.preview_caption.set_label(&anim.caption());
         *self.animation.borrow_mut() = Some(anim);
         self.preview_area.queue_draw();
 
-        if is_animated && initial_delay > 0 {
+        if anim_plays && initial_delay > 0 {
             self.schedule_next_frame(generation, initial_delay);
         }
     }

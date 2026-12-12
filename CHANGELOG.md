@@ -3,6 +3,17 @@
 All notable user-facing changes to Ctrl87 Flasher are documented here.
 Each release section (`## [vX.Y.Z]`) is published automatically as the GitHub Release notes.
 
+## [v1.2.0] - 2026-12-12
+
+### Highlights
+
+- **Blood Drops 16 × 12 Animation Asset:** Added `assets/blood-drops.gif`, a seamless looping 40-frame animation featuring 3 px teardrop blood droplets with glossy highlights and tapering trails that fade smoothly to black.
+- **Typing-Reactive Speed (`FLAG_REACTIVE_SPEED`):** Any animated Display Slot (stock, legacy, or custom) can now enable typing-reactive speedup — playing faster the faster you type, just like the stock Code Rain animation. Available as a toggle in the GTK detail view (animations only) and via `--reactive-speed` in `ctrl87 import-media`.
+- **Redesigned Asset Manager UI (GNOME Extensions Style):**
+  - Replaced up/down buttons with a left-side drag handle on each Display Slot for click-and-drag reordering.
+  - Moved the live 16 × 12 preview, animation settings, custom import options, and slot removal into a dedicated per-slot detail sub-page (`adw::NavigationView`), keeping the main slot list clean and compact.
+- **Non-Destructive Colour Themes & Wallpaper Matching:** Recolour any RGB565 or RGB888 Display Slot from its detail page using a custom base colour picker or by extracting a vibrant accent colour from a desktop wallpaper image (`PNG`, `JPEG`, `GIF`). Supports both *Hue Shift* (preserving multi-colour harmony) and *Tint* (uniform colour theme), with instant, lossless reset to default colours.
+
 ## [v1.1.1] - 2026-12-11
 
 ### Highlights

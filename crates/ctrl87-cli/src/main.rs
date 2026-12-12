@@ -177,6 +177,9 @@ enum Command {
         /// Optional maximum number of frames to keep (even sampling preserving total duration).
         #[arg(long)]
         max_frames: Option<u16>,
+        /// Speed up animation playback as you type (animations only; hides key labels while active).
+        #[arg(long)]
+        reactive_speed: bool,
     },
 }
 
@@ -426,12 +429,13 @@ fn main() -> ExitCode {
         Command::Extract { source, library, out, scale, no_gif, list } => {
             extract(&source, library.as_deref(), &out, scale, !no_gif, list)
         }
-        Command::ImportMedia { library, file, name, scale, filter, encoding, max_frames } => {
+        Command::ImportMedia { library, file, name, scale, filter, encoding, max_frames, reactive_speed } => {
             let opts = MediaImportOptions {
                 scale_mode: scale.into(),
                 filter: filter.into(),
                 encoding: encoding.into(),
                 max_frames,
+                reactive_speed,
             };
             import_media_cmd(&library, &file, name.as_deref(), opts)
         }
@@ -1041,6 +1045,7 @@ mod tests {
             "rgb888",
             "--max-frames",
             "12",
+            "--reactive-speed",
         ])
         .expect("parse import-media");
         assert!(matches!(
@@ -1053,6 +1058,7 @@ mod tests {
                 filter: CliFilter::Nearest,
                 encoding: CliEncoding::Rgb888,
                 max_frames: Some(12),
+                reactive_speed: true,
             } if library == Path::new("my-lib") && file == Path::new("anim.gif") && name == "Wave"
         ));
     }

@@ -245,6 +245,7 @@ fn full_lifecycle_stock_backup_extract_import_pack_flash_exit_and_restore() {
                 filter: DownscaleFilter::Smooth,
                 max_frames: Some(4),
                 encoding: SlotEncoding::Rgb565,
+                reactive_speed: false,
             },
         )
         .expect("import custom gif");

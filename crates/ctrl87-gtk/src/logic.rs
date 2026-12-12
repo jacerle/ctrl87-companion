@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ctrl87_core::Error;
 use ctrl87_core::asset_library::{
     AssetLibrary, BackupAndExtractReport, BudgetSummary, ExtractionStatus, LibrarySource, MAX_SPEED_PERCENT,
     MIN_SPEED_PERCENT, SlotEntry, StockBackupInfo,
@@ -14,6 +15,7 @@ use ctrl87_core::asset_partition::{DisplaySlot, FLAG_MONO_GRADIENT, MAX_DISPLAY_
 use ctrl87_core::assets::display::{self, COLS, Frame, ROWS};
 use ctrl87_core::assets::extractor::{ExtractorRegistry, SlotOrigin};
 use ctrl87_core::assets::media::{DEFAULT_ANIMATION_DELAY_MS, DownscaleFilter, MediaImportOptions, ScaleMode};
+use ctrl87_core::device::DeviceState;
 use ctrl87_core::flashmap;
 use ctrl87_core::write::WritePlan;
 use serde::{Deserialize, Serialize};
@@ -25,6 +27,76 @@ pub const SPEED_STEP_PERCENT: i32 = 10;
 pub const MIN_PREVIEW_DELAY_MS: u64 = 16;
 /// Default tint colour for monochrome slots without `FLAG_MONO_GRADIENT`.
 const MONO_TINT: [u8; 3] = [0x60, 0xE0, 0xFF];
+
+/// Visual tone for the keyboard connection status row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceStatusTone {
+    /// Device detection is in progress.
+    Checking,
+    /// Keyboard is connected in normal firmware mode.
+    Connected,
+    /// Keyboard is connected in ROM loader mode (`a700:0002`).
+    InLoader,
+    /// No keyboard found or USB/detection error.
+    Disconnected,
+}
+
+/// UI-ready presentation for the Keyboard tab's connection status row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceStatusDisplay {
+    /// Subtitle text shown under "Connected Device".
+    pub subtitle: String,
+    /// Symbolic icon name for the row prefix.
+    pub icon_name: &'static str,
+    /// Visual tone controlling icon/row CSS classes.
+    pub tone: DeviceStatusTone,
+    /// Whether the contextual "Leave Loader" recovery button should be visible.
+    pub show_leave_loader: bool,
+}
+
+impl DeviceStatusDisplay {
+    /// Neutral "checking" state shown while detection is running.
+    #[must_use]
+    pub fn checking() -> Self {
+        Self {
+            subtitle: String::from("Checking…"),
+            icon_name: "input-keyboard-symbolic",
+            tone: DeviceStatusTone::Checking,
+            show_leave_loader: false,
+        }
+    }
+
+    /// Maps a `device::detect()` outcome to icon, subtitle, tone, and conditional recovery controls.
+    #[must_use]
+    pub fn from_detection(result: &Result<DeviceState, Error>) -> Self {
+        match result {
+            Ok(DeviceState::NotFound) => Self {
+                subtitle: String::from("No CTRL87 keyboard connected"),
+                icon_name: "dialog-warning-symbolic",
+                tone: DeviceStatusTone::Disconnected,
+                show_leave_loader: false,
+            },
+            Ok(dev @ (DeviceState::Vendor { .. } | DeviceState::Ctrl87 { .. })) => Self {
+                subtitle: dev.to_string(),
+                icon_name: "emblem-ok-symbolic",
+                tone: DeviceStatusTone::Connected,
+                show_leave_loader: false,
+            },
+            Ok(DeviceState::InLoader) => Self {
+                subtitle: String::from("In ROM loader mode (a700:0002)"),
+                icon_name: "dialog-warning-symbolic",
+                tone: DeviceStatusTone::InLoader,
+                show_leave_loader: true,
+            },
+            Err(e) => Self {
+                subtitle: format!("Error: {e}"),
+                icon_name: "dialog-error-symbolic",
+                tone: DeviceStatusTone::Disconnected,
+                show_leave_loader: false,
+            },
+        }
+    }
+}
 
 /// UI-ready presentation of an **Asset Library**'s Bank B budget.
 #[derive(Debug, Clone, PartialEq)]
@@ -1104,5 +1176,36 @@ mod tests {
         assert_eq!(format_speed_label(100), "Base speed × 1.0");
         assert_eq!(format_speed_label(120), "Base speed × 1.2");
         assert_eq!(format_speed_label(50), "Base speed × 0.5");
+    }
+
+    #[test]
+    fn device_status_display_maps_all_detection_states() {
+        let checking = DeviceStatusDisplay::checking();
+        assert_eq!(checking.tone, DeviceStatusTone::Checking);
+        assert!(!checking.show_leave_loader);
+
+        let not_found = DeviceStatusDisplay::from_detection(&Ok(DeviceState::NotFound));
+        assert_eq!(not_found.tone, DeviceStatusTone::Disconnected);
+        assert!(!not_found.show_leave_loader);
+        assert!(not_found.subtitle.contains("No CTRL87"));
+
+        let vendor = DeviceStatusDisplay::from_detection(&Ok(DeviceState::Vendor { version: "1.13".into() }));
+        assert_eq!(vendor.tone, DeviceStatusTone::Connected);
+        assert!(!vendor.show_leave_loader);
+        assert!(vendor.subtitle.contains("1.13"));
+
+        let ctrl87 = DeviceStatusDisplay::from_detection(&Ok(DeviceState::Ctrl87 { version: Some("M4 0.14".into()) }));
+        assert_eq!(ctrl87.tone, DeviceStatusTone::Connected);
+        assert!(!ctrl87.show_leave_loader);
+        assert!(ctrl87.subtitle.contains("M4 0.14"));
+
+        let loader = DeviceStatusDisplay::from_detection(&Ok(DeviceState::InLoader));
+        assert_eq!(loader.tone, DeviceStatusTone::InLoader);
+        assert!(loader.show_leave_loader);
+
+        let err = DeviceStatusDisplay::from_detection(&Err(Error::UsbPermission("a700:0002".into())));
+        assert_eq!(err.tone, DeviceStatusTone::Disconnected);
+        assert!(!err.show_leave_loader);
+        assert!(err.subtitle.starts_with("Error:"));
     }
 }

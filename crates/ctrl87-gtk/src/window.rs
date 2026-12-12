@@ -15,6 +15,7 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::assets_view::{AssetManager, AssetManagerCallbacks};
+use crate::logic::{DeviceStatusDisplay, DeviceStatusTone};
 use crate::setup_dialog::SetupWizard;
 use crate::worker::{self, UiEvent, WriteOutcome, WriteTarget};
 
@@ -34,6 +35,8 @@ struct UiState {
     // Keyboard tab
     udev_banner: adw::Banner,
     status_row: adw::ActionRow,
+    status_icon: gtk4::Image,
+    leave_loader_btn: gtk4::Button,
     // Flash tab
     releases: RefCell<Vec<Release>>,
     release_model: gtk4::StringList,
@@ -70,6 +73,25 @@ impl UiState {
         }
     }
 
+    fn set_device_status(&self, display: &DeviceStatusDisplay) {
+        self.status_row.set_subtitle(&glib::markup_escape_text(&display.subtitle));
+        self.status_icon.set_icon_name(Some(display.icon_name));
+        for cls in ["success", "warning", "error"] {
+            self.status_icon.remove_css_class(cls);
+        }
+        self.status_row.remove_css_class("status-disconnected");
+        match display.tone {
+            DeviceStatusTone::Checking => {}
+            DeviceStatusTone::Connected => self.status_icon.add_css_class("success"),
+            DeviceStatusTone::InLoader => self.status_icon.add_css_class("warning"),
+            DeviceStatusTone::Disconnected => {
+                self.status_icon.add_css_class("error");
+                self.status_row.add_css_class("status-disconnected");
+            }
+        }
+        self.leave_loader_btn.set_visible(display.show_leave_loader);
+    }
+
     fn show_error(&self, err: &Error) {
         if matches!(err, Error::UsbPermission(_)) {
             self.udev_banner.set_revealed(true);
@@ -100,13 +122,10 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     let stack = adw::ViewStack::new();
     let switcher = adw::ViewSwitcher::builder().stack(&stack).policy(adw::ViewSwitcherPolicy::Wide).build();
 
-    let refresh_btn =
-        gtk4::Button::builder().icon_name("view-refresh-symbolic").tooltip_text("Refresh keyboard status").build();
     let about_btn =
         gtk4::Button::builder().icon_name("help-about-symbolic").tooltip_text("About Ctrl87 Flasher").build();
 
     let header = adw::HeaderBar::builder().title_widget(&switcher).build();
-    header.pack_start(&refresh_btn);
     header.pack_end(&about_btn);
 
     // --- Keyboard page ---
@@ -115,6 +134,25 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         .button_label("Copy Install Command")
         .revealed(false)
         .build();
+
+    let status_icon = gtk4::Image::builder().icon_name("input-keyboard-symbolic").valign(gtk4::Align::Center).build();
+    let leave_loader_btn =
+        gtk4::Button::builder().label("Leave Loader").valign(gtk4::Align::Center).visible(false).build();
+    let refresh_btn = gtk4::Button::builder()
+        .icon_name("view-refresh-symbolic")
+        .tooltip_text("Refresh keyboard connection")
+        .css_classes(["flat"])
+        .valign(gtk4::Align::Center)
+        .build();
+    let status_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    status_actions.append(&leave_loader_btn);
+    status_actions.append(&refresh_btn);
+    let status_row = adw::ActionRow::builder().title("Connected Device").subtitle("Checking…").build();
+    status_row.add_prefix(&status_icon);
+    status_row.add_suffix(&status_actions);
+
+    let conn_group = adw::PreferencesGroup::builder().title("Keyboard").build();
+    conn_group.add(&status_row);
 
     let guided_setup_btn = gtk4::Button::builder()
         .label("Start Guided Setup…")
@@ -132,22 +170,6 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     let setup_group = adw::PreferencesGroup::builder().title("First-Time Setup").build();
     setup_group.add(&guided_setup_row);
 
-    let status_row = adw::ActionRow::builder().title("Connected Device").subtitle("Checking…").build();
-    let enter_loader_btn = gtk4::Button::builder().label("Enter Loader").valign(gtk4::Align::Center).build();
-    let leave_loader_btn = gtk4::Button::builder().label("Leave Loader").valign(gtk4::Align::Center).build();
-    let loader_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    loader_box.append(&enter_loader_btn);
-    loader_box.append(&leave_loader_btn);
-    let loader_row = adw::ActionRow::builder()
-        .title("ROM Loader Mode")
-        .subtitle("Restart the keyboard into its Sagitta ROM loader (a700:0002) or back into firmware")
-        .build();
-    loader_row.add_suffix(&loader_box);
-
-    let conn_group = adw::PreferencesGroup::builder().title("Keyboard").build();
-    conn_group.add(&status_row);
-    conn_group.add(&loader_row);
-
     let backup_btn = gtk4::Button::builder().label("Save Backup…").valign(gtk4::Align::Center).build();
     let backup_row = adw::ActionRow::builder()
         .title("Full 1 MiB Flash Backup")
@@ -161,8 +183,8 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     backup_group.add(&backup_row);
 
     let keyboard_page = adw::PreferencesPage::new();
-    keyboard_page.add(&setup_group);
     keyboard_page.add(&conn_group);
+    keyboard_page.add(&setup_group);
     keyboard_page.add(&backup_group);
 
     let keyboard_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -272,6 +294,8 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         cancel_btn: cancel_btn.clone(),
         udev_banner: udev_banner.clone(),
         status_row,
+        status_icon,
+        leave_loader_btn: leave_loader_btn.clone(),
         releases: RefCell::new(Vec::new()),
         release_model,
         release_combo,
@@ -304,7 +328,6 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         &about_btn,
         &udev_banner,
         &guided_setup_btn,
-        &enter_loader_btn,
         &leave_loader_btn,
         &backup_btn,
         &check_releases_btn,
@@ -337,7 +360,6 @@ fn connect_signals(
     about_btn: &gtk4::Button,
     udev_banner: &adw::Banner,
     guided_setup_btn: &gtk4::Button,
-    enter_loader_btn: &gtk4::Button,
     leave_loader_btn: &gtk4::Button,
     backup_btn: &gtk4::Button,
     check_releases_btn: &gtk4::Button,
@@ -349,7 +371,7 @@ fn connect_signals(
 ) {
     let st = Rc::clone(state);
     refresh_btn.connect_clicked(move |_| {
-        st.status_row.set_subtitle("Checking…");
+        st.set_device_status(&DeviceStatusDisplay::checking());
         worker::spawn_detect(st.tx.clone());
     });
 
@@ -407,15 +429,6 @@ fn connect_signals(
             tok.cancel();
             st.progress_label.set_label("Cancelling at next safe point…");
         }
-    });
-
-    let st = Rc::clone(state);
-    enter_loader_btn.connect_clicked(move |_| {
-        if st.busy.get() {
-            return;
-        }
-        st.set_busy(true, Some("Entering ROM loader…"), None);
-        worker::spawn_enter_loader(st.tx.clone());
     });
 
     let st = Rc::clone(state);
@@ -576,15 +589,13 @@ fn pick_backup_and_write(state: &Rc<UiState>, target: WriteTarget) {
 #[allow(clippy::too_many_lines)]
 fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
     match ev {
-        UiEvent::Detected(Ok(dev)) => {
-            state.udev_banner.set_revealed(false);
-            state.status_row.set_subtitle(&glib::markup_escape_text(&dev.to_string()));
-        }
-        UiEvent::Detected(Err(e)) => {
-            if matches!(e, Error::UsbPermission(_)) {
-                state.udev_banner.set_revealed(true);
+        UiEvent::Detected(res) => {
+            match &res {
+                Ok(_) => state.udev_banner.set_revealed(false),
+                Err(Error::UsbPermission(_)) => state.udev_banner.set_revealed(true),
+                Err(_) => {}
             }
-            state.status_row.set_subtitle(&glib::markup_escape_text(&format!("Error: {e}")));
+            state.set_device_status(&DeviceStatusDisplay::from_detection(&res));
         }
         UiEvent::Status(msg) => {
             if let Some(wiz) = state.active_wizard.borrow().as_ref() {

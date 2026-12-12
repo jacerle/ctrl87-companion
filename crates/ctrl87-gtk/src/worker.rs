@@ -138,20 +138,6 @@ pub fn spawn_detect(tx: Sender<UiEvent>) {
     });
 }
 
-/// Enters the ROM loader on a background thread.
-pub fn spawn_enter_loader(tx: Sender<UiEvent>) {
-    std::thread::spawn(move || {
-        let res = (|| -> Result<String> {
-            let _ = tx.send(UiEvent::Status("Entering ROM loader…".into()));
-            let state = device::detect()?;
-            device::enter_loader(&state)?;
-            Ok("Keyboard is now in loader mode".into())
-        })();
-        let _ = tx.send(UiEvent::Finished(res));
-        let _ = tx.send(UiEvent::Detected(device::detect()));
-    });
-}
-
 /// Leaves the ROM loader on a background thread.
 pub fn spawn_leave_loader(tx: Sender<UiEvent>) {
     std::thread::spawn(move || {

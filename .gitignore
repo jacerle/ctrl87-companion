@@ -4,5 +4,7 @@
 /flatpak-repo
 /.flatpak-builder
 *.flatpak
-# Flash dumps and vendor files are never committed.
+# Flash dumps, checksum sidecars, and local scratch files are never committed.
 *.bin
+*.bin.sha256
+/work/

@@ -10,6 +10,30 @@ permissions:
   contents: write
 
 jobs:
+  verify-version:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Cargo.toml, CHANGELOG.md, and metainfo.xml match tag
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          CARGO_VER="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version =/{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)"
+          if [ "${CARGO_VER}" != "${VER}" ]; then
+            echo "error: Cargo.toml version (${CARGO_VER}) != tag (${VER})" >&2
+            exit 1
+          fi
+          if ! grep -q "^## \[${TAG}\]" CHANGELOG.md; then
+            echo "error: CHANGELOG.md is missing a '## [${TAG}]' section" >&2
+            exit 1
+          fi
+          if ! grep -q "version=\"${VER}\"" crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Flasher.metainfo.xml; then
+            echo "error: metainfo.xml is missing <release version=\"${VER}\" ... />" >&2
+            exit 1
+          fi
+
   cli:
     runs-on: ubuntu-latest
     steps:
@@ -66,7 +90,7 @@ jobs:
             dist/*.flatpak.sha256
 
   publish:
-    needs: [cli, flatpak]
+    needs: [verify-version, cli, flatpak]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

@@ -20,7 +20,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets
-      - run: cargo test --workspace
+      - run: cargo clippy --locked --workspace --all-targets
+      - run: cargo test --locked --workspace
       - name: Validate AppStream metainfo
         run: appstreamcli validate --no-net crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Flasher.metainfo.xml

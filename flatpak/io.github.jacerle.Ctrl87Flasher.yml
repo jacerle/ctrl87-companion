@@ -12,6 +12,8 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --device=all
+  - --filesystem=xdg-pictures:ro
+  - --filesystem=xdg-data/backgrounds:ro
 
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin

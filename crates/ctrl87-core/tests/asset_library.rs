@@ -593,3 +593,94 @@ fn populate_from_stock_bytes_preserves_slot_order_and_enabled_state() {
         ]
     );
 }
+
+#[test]
+fn slot_speed_percent_scales_delays_non_destructively_and_persists() {
+    let tmp = TempDir::new("slot-speed");
+    let lib_dir = tmp.path().join("asset-library");
+    let registry = ExtractorRegistry::builtin();
+    let flash = synthetic_fw113_flash(false);
+
+    let ExtractResult::Extracted { mut library, .. } =
+        AssetLibrary::extract_from_bytes(&lib_dir, &flash, &registry, None).expect("extract")
+    else {
+        panic!("expected fw 1.13 extraction");
+    };
+
+    // Baseline stock-dino has uniform delay 120 ms (from fw 1.13 extractor).
+    let baseline_entry = library.manifest().slots.iter().find(|s| s.id == "stock-dino").expect("stock-dino").clone();
+    assert_eq!(baseline_entry.speed_percent, None);
+    let orig_default_delay = baseline_entry.default_delay_ms;
+    assert!(orig_default_delay > 0);
+
+    // Set 200% (2.0x) speed: loaded slot & packed partition should halve delays, while manifest keeps original delays.
+    let updated = library.set_slot_speed_percent("stock-dino", Some(200)).expect("set 200% speed");
+    assert_eq!(updated.speed_percent, Some(200));
+    assert_eq!(updated.default_delay_ms, orig_default_delay, "manifest base delay must remain untouched");
+
+    let loaded = library.load_slot(&updated).expect("load scaled slot");
+    let expected_half = u16::try_from(((u64::from(orig_default_delay) * 100 + 100) / 200).max(16)).expect("fits u16");
+    assert_eq!(loaded.default_delay_ms, expected_half);
+
+    // Packed C87A partition must contain the scaled delay.
+    let packed = library.pack_asset_partition().expect("pack");
+    let parsed = ctrl87_core::asset_partition::AssetPartition::parse(&packed).expect("parse packed");
+    let dino_idx = library.manifest().slots.iter().position(|s| s.id == "stock-dino").expect("dino idx");
+    assert_eq!(parsed.display_slots[dino_idx].default_delay_ms, expected_half);
+
+    // Reopening from disk preserves speed_percent.
+    let mut reopened = AssetLibrary::open(&lib_dir).expect("reopen");
+    let reopened_dino = reopened.manifest().slots.iter().find(|s| s.id == "stock-dino").expect("dino");
+    assert_eq!(reopened_dino.speed_percent, Some(200));
+
+    // Setting 100% (default) normalizes to None and restores original delay.
+    let reset = reopened.set_slot_speed_percent("stock-dino", Some(100)).expect("reset to 100%");
+    assert_eq!(reset.speed_percent, None);
+    let restored = reopened.load_slot(&reset).expect("load restored slot");
+    assert_eq!(restored.default_delay_ms, orig_default_delay);
+}
+
+#[test]
+fn slot_speed_percent_scales_per_step_delays_clamps_validates_and_survives_refresh() {
+    let tmp = TempDir::new("slot-speed-edges");
+    let lib_dir = tmp.path().join("asset-library");
+    let registry = ExtractorRegistry::builtin();
+    let flash = synthetic_fw113_flash(true);
+
+    let ExtractResult::Extracted { mut library, .. } =
+        AssetLibrary::extract_from_bytes(&lib_dir, &flash, &registry, None).expect("extract")
+    else {
+        panic!("expected fw 1.13 extraction");
+    };
+
+    // Static slot rejects non-default speed.
+    let err = library.set_slot_speed_percent("legacy-custom-picture", Some(120)).expect_err("static slot must fail");
+    assert!(err.to_string().contains("static"), "unexpected error: {err}");
+
+    // Out-of-range speeds rejected.
+    assert!(library.set_slot_speed_percent("stock-dino", Some(10)).is_err());
+    assert!(library.set_slot_speed_percent("stock-dino", Some(500)).is_err());
+
+    // Custom APNG with per-step delays [120, 60, 20]: at 120% -> [100, 50, 17]; at 400% -> [30, 16, 16].
+    let f1 = ctrl87_core::assets::encode::RasterImage { width: 16, height: 12, rgb: vec![0x10; 16 * 12 * 3] };
+    let f2 = ctrl87_core::assets::encode::RasterImage { width: 16, height: 12, rgb: vec![0x80; 16 * 12 * 3] };
+    let f3 = ctrl87_core::assets::encode::RasterImage { width: 16, height: 12, rgb: vec![0xF0; 16 * 12 * 3] };
+    let apng = ctrl87_core::assets::encode::encode_png(&[&f1, &f2, &f3], Some(&[120, 60, 20])).expect("apng");
+    let custom = library
+        .import_media_bytes(&apng, "Var Delay", ctrl87_core::assets::media::MediaImportOptions::default())
+        .expect("import apng");
+
+    let s120 = library.set_slot_speed_percent(&custom.id, Some(120)).expect("set 120%");
+    let loaded_120 = library.load_slot(&s120).expect("load 120%");
+    assert_eq!(loaded_120.delays_ms, vec![100, 50, 17]);
+
+    let s400 = library.set_slot_speed_percent(&custom.id, Some(400)).expect("set 400%");
+    let loaded_400 = library.load_slot(&s400).expect("load 400%");
+    assert_eq!(loaded_400.delays_ms, vec![30, 16, 16]);
+
+    // Stock refresh preserves stock slot speed_percent.
+    library.set_slot_speed_percent("stock-rain", Some(150)).expect("set stock-rain 150%");
+    library.populate_from_stock_bytes(&flash, &registry, None).expect("refresh stock");
+    let rain = library.manifest().slots.iter().find(|s| s.id == "stock-rain").expect("stock-rain");
+    assert_eq!(rain.speed_percent, Some(150));
+}

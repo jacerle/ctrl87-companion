@@ -3,12 +3,14 @@
 //! Bank B budget tracking, and Bank B-only flashing.
 
 use std::cell::{Cell, RefCell};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
 use ctrl87_core::Error;
-use ctrl87_core::asset_library::{AssetLibrary, ExtractResult, ExtractionStatus};
+use ctrl87_core::asset_library::{
+    AssetLibrary, DEFAULT_SPEED_PERCENT, ExtractResult, ExtractionStatus, MAX_SPEED_PERCENT, MIN_SPEED_PERCENT,
+};
 use ctrl87_core::asset_partition::SlotEncoding;
 use ctrl87_core::assets::display::{COLS, ROWS};
 use ctrl87_core::assets::extractor::ExtractorRegistry;
@@ -18,7 +20,7 @@ use gtk4::{gdk, gio, glib};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::logic::{self, BudgetDisplay, PreviewAnimation};
+use crate::logic::{self, AppState, BudgetDisplay, PreviewAnimation};
 
 const PAGE_TAG_LIST: &str = "list";
 const PAGE_TAG_DETAIL: &str = "detail";
@@ -42,6 +44,8 @@ pub struct AssetManager {
     detail_page: adw::NavigationPage,
     window: adw::ApplicationWindow,
     callbacks: AssetManagerCallbacks,
+    state_path: PathBuf,
+    app_state: RefCell<AppState>,
     library: RefCell<Option<AssetLibrary>>,
     selected_slot_id: RefCell<Option<String>>,
     animation: RefCell<Option<PreviewAnimation>>,
@@ -69,6 +73,10 @@ pub struct AssetManager {
 
     // Detail sub-page widgets: animation behaviour
     playback_group: adw::PreferencesGroup,
+    speed_row: adw::ActionRow,
+    speed_minus_btn: gtk4::Button,
+    speed_plus_btn: gtk4::Button,
+    speed_reset_btn: gtk4::Button,
     reactive_speed_switch: adw::SwitchRow,
 
     // Detail sub-page widgets: colour theme override
@@ -226,14 +234,49 @@ impl AssetManager {
         preview_group.add(&preview_frame);
 
         // --- Detail sub-page: Animation Behaviour group (animations only) ---
+        let speed_minus_btn = gtk4::Button::builder()
+            .icon_name("list-remove-symbolic")
+            .valign(gtk4::Align::Center)
+            .tooltip_text("Decrease playback speed by 0.1×")
+            .build();
+        let speed_plus_btn = gtk4::Button::builder()
+            .icon_name("list-add-symbolic")
+            .valign(gtk4::Align::Center)
+            .tooltip_text("Increase playback speed by 0.1×")
+            .build();
+        let speed_stepper = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .css_classes(["linked"])
+            .valign(gtk4::Align::Center)
+            .build();
+        speed_stepper.append(&speed_minus_btn);
+        speed_stepper.append(&speed_plus_btn);
+
+        let speed_reset_btn = gtk4::Button::builder()
+            .label("Reset")
+            .valign(gtk4::Align::Center)
+            .tooltip_text("Reset playback speed to base speed (× 1.0)")
+            .sensitive(false)
+            .build();
+        let speed_controls = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        speed_controls.append(&speed_stepper);
+        speed_controls.append(&speed_reset_btn);
+
+        let speed_row = adw::ActionRow::builder()
+            .title("Playback Speed")
+            .subtitle(logic::format_speed_label(DEFAULT_SPEED_PERCENT))
+            .build();
+        speed_row.add_suffix(&speed_controls);
+
         let reactive_speed_switch = adw::SwitchRow::builder()
             .title("Typing-Reactive Speed")
             .subtitle(
-                "Plays faster the faster you type, similar to the stock Code Rain animation. \
+                "Plays faster the faster you type, scaled from the playback speed above. \
                  Key labels are hidden while active.",
             )
             .build();
         let playback_group = adw::PreferencesGroup::builder().title("Animation Behaviour").visible(false).build();
+        playback_group.add(&speed_row);
         playback_group.add(&reactive_speed_switch);
 
         // --- Detail sub-page: Colour Theme group (RGB565 / RGB888 slots) ---
@@ -359,11 +402,16 @@ impl AssetManager {
         let root = adw::NavigationView::new();
         root.add(&list_page);
 
+        let state_path = glib::user_config_dir().join("ctrl87-flasher").join("state.json");
+        let app_state = AppState::load(&state_path);
+
         let mgr = Rc::new(Self {
             root,
             detail_page,
             window,
             callbacks,
+            state_path,
+            app_state: RefCell::new(app_state),
             library: RefCell::new(None),
             selected_slot_id: RefCell::new(None),
             animation: RefCell::new(None),
@@ -381,6 +429,10 @@ impl AssetManager {
             preview_area,
             preview_caption,
             playback_group,
+            speed_row,
+            speed_minus_btn: speed_minus_btn.clone(),
+            speed_plus_btn: speed_plus_btn.clone(),
+            speed_reset_btn: speed_reset_btn.clone(),
             reactive_speed_switch: reactive_speed_switch.clone(),
             color_group,
             color_row,
@@ -401,6 +453,9 @@ impl AssetManager {
             &extract_stock_btn,
             &add_media_btn,
             &flash_bank_b_btn,
+            &speed_minus_btn,
+            &speed_plus_btn,
+            &speed_reset_btn,
             &reactive_speed_switch,
             &color_button,
             &reset_color_btn,
@@ -412,8 +467,32 @@ impl AssetManager {
             &max_frames_spin,
             &remove_slot_btn,
         );
+        mgr.try_restore_last_library();
 
         mgr
+    }
+
+    /// Attempts to silently re-open the last used **Asset Library** on startup.
+    fn try_restore_last_library(self: &Rc<Self>) {
+        let last_dir = self.app_state.borrow().library_dir.clone();
+        if let Some(dir) = last_dir
+            && let Ok(lib) = AssetLibrary::open(&dir)
+        {
+            *self.library.borrow_mut() = Some(lib);
+            self.refresh_all();
+        }
+    }
+
+    fn update_app_state(&self, update: impl FnOnce(&mut AppState)) {
+        let mut state = self.app_state.borrow_mut();
+        update(&mut state);
+        let _ = state.save(&self.state_path);
+    }
+
+    fn apply_initial_folder(dialog: &gtk4::FileDialog, dir: Option<PathBuf>) {
+        if let Some(dir) = dir {
+            dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
+        }
     }
 
     /// Loads an existing **Asset Library** directory into the Asset Manager and refreshes all UI state.
@@ -421,6 +500,7 @@ impl AssetManager {
         match AssetLibrary::open(dir) {
             Ok(lib) => {
                 *self.library.borrow_mut() = Some(lib);
+                self.update_app_state(|s| s.set_library_dir(dir));
                 self.close_slot_detail();
                 self.refresh_all();
                 (self.callbacks.toast)(&format!("Opened Asset Library: {}", dir.display()));
@@ -490,6 +570,9 @@ impl AssetManager {
         extract_stock_btn: &gtk4::Button,
         add_media_btn: &gtk4::Button,
         flash_bank_b_btn: &gtk4::Button,
+        speed_minus_btn: &gtk4::Button,
+        speed_plus_btn: &gtk4::Button,
+        speed_reset_btn: &gtk4::Button,
         reactive_speed_switch: &adw::SwitchRow,
         color_button: &gtk4::ColorDialogButton,
         reset_color_btn: &gtk4::Button,
@@ -512,6 +595,7 @@ impl AssetManager {
         let mgr = Rc::clone(self);
         open_lib_btn.connect_clicked(move |_| {
             let dialog = gtk4::FileDialog::builder().title("Open Asset Library Folder").build();
+            Self::apply_initial_folder(&dialog, mgr.app_state.borrow().library_initial_folder());
             let mgr2 = Rc::clone(&mgr);
             dialog.select_folder(Some(&mgr.window), gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res
@@ -525,6 +609,7 @@ impl AssetManager {
         let mgr = Rc::clone(self);
         new_lib_btn.connect_clicked(move |_| {
             let dialog = gtk4::FileDialog::builder().title("Choose Folder for New Asset Library").build();
+            Self::apply_initial_folder(&dialog, mgr.app_state.borrow().library_initial_folder());
             let mgr2 = Rc::clone(&mgr);
             dialog.select_folder(Some(&mgr.window), gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res
@@ -533,6 +618,7 @@ impl AssetManager {
                     match AssetLibrary::init_custom_only(&dir) {
                         Ok(lib) => {
                             *mgr2.library.borrow_mut() = Some(lib);
+                            mgr2.update_app_state(|s| s.set_library_dir(&dir));
                             mgr2.close_slot_detail();
                             mgr2.refresh_all();
                             (mgr2.callbacks.toast)(&format!("Created Asset Library in {}", dir.display()));
@@ -547,6 +633,7 @@ impl AssetManager {
         extract_stock_btn.connect_clicked(move |_| {
             let dialog =
                 gtk4::FileDialog::builder().title("Choose Stock Backup (1 MiB) or Vendor fw 1.13 File").build();
+            Self::apply_initial_folder(&dialog, mgr.app_state.borrow().library_initial_folder());
             let mgr2 = Rc::clone(&mgr);
             dialog.open(Some(&mgr.window), gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res
@@ -575,11 +662,13 @@ impl AssetManager {
                 .filters(&filters)
                 .default_filter(&filter)
                 .build();
+            Self::apply_initial_folder(&dialog, mgr.app_state.borrow().media_initial_folder());
             let mgr2 = Rc::clone(&mgr);
             dialog.open(Some(&mgr.window), gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res
                     && let Some(path) = file.path()
                 {
+                    mgr2.update_app_state(|s| s.record_media_file(&path));
                     mgr2.import_media_from_path(&path);
                 }
             });
@@ -602,6 +691,13 @@ impl AssetManager {
                 Err(e) => (mgr.callbacks.show_error)(&e),
             }
         });
+
+        let mgr = Rc::clone(self);
+        speed_minus_btn.connect_clicked(move |_| mgr.adjust_speed_steps(-1));
+        let mgr = Rc::clone(self);
+        speed_plus_btn.connect_clicked(move |_| mgr.adjust_speed_steps(1));
+        let mgr = Rc::clone(self);
+        speed_reset_btn.connect_clicked(move |_| mgr.reset_speed());
 
         let mgr = Rc::clone(self);
         reactive_speed_switch.connect_active_notify(move |_| mgr.apply_reactive_speed_from_ui());
@@ -630,11 +726,20 @@ impl AssetManager {
                 .filters(&filters)
                 .default_filter(&filter)
                 .build();
+            let pics_dir = glib::user_special_dir(glib::UserDirectory::Pictures);
+            let user_bg_dir = glib::user_data_dir().join("backgrounds");
+            let initial = mgr.app_state.borrow().wallpaper_initial_folder(
+                &[Path::new("/usr/share/backgrounds"), Path::new("/usr/share/wallpapers")],
+                pics_dir.as_deref(),
+                Some(user_bg_dir.as_path()),
+            );
+            Self::apply_initial_folder(&dialog, initial);
             let mgr2 = Rc::clone(&mgr);
             dialog.open(Some(&mgr.window), gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res
                     && let Some(path) = file.path()
                 {
+                    mgr2.update_app_state(|s| s.record_wallpaper_file(&path));
                     mgr2.apply_wallpaper_accent_from_path(&path);
                 }
             });
@@ -703,6 +808,7 @@ impl AssetManager {
             // No library open yet: ask the user where to create the Asset Library folder.
             let source_owned = source_path.to_path_buf();
             let dialog = gtk4::FileDialog::builder().title("Choose Destination Asset Library Folder").build();
+            Self::apply_initial_folder(&dialog, self.app_state.borrow().library_initial_folder());
             let mgr = Rc::clone(self);
             dialog.select_folder(Some(&self.window), gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res
@@ -711,6 +817,7 @@ impl AssetManager {
                     match AssetLibrary::extract_from_file(&dir, &source_owned, &registry) {
                         Ok(ExtractResult::Extracted { library, .. }) => {
                             *mgr.library.borrow_mut() = Some(library);
+                            mgr.update_app_state(|s| s.set_library_dir(&dir));
                             mgr.close_slot_detail();
                             mgr.refresh_all();
                             (mgr.callbacks.toast)(&format!("Extracted stock assets into {}", dir.display()));
@@ -740,6 +847,49 @@ impl AssetManager {
                 self.open_slot_detail(entry.id);
             }
             Err(e) => (self.callbacks.show_error)(&e),
+        }
+    }
+
+    fn adjust_speed_steps(self: &Rc<Self>, delta_steps: i32) {
+        let Some(slot_id) = self.selected_slot_id.borrow().clone() else {
+            return;
+        };
+        let res = {
+            let mut guard = self.library.borrow_mut();
+            guard.as_mut().and_then(|lib| {
+                let current = lib.manifest().slots.iter().find(|s| s.id == slot_id)?.effective_speed_percent();
+                let next = logic::step_speed_percent(current, delta_steps);
+                if next == current {
+                    return None;
+                }
+                Some(lib.set_slot_speed_percent(&slot_id, Some(next)))
+            })
+        };
+        match res {
+            Some(Ok(_)) => self.refresh_selected_slot(),
+            Some(Err(e)) => {
+                (self.callbacks.show_error)(&e);
+                self.refresh_selected_slot();
+            }
+            None => {}
+        }
+    }
+
+    fn reset_speed(self: &Rc<Self>) {
+        let Some(slot_id) = self.selected_slot_id.borrow().clone() else {
+            return;
+        };
+        let res = {
+            let mut guard = self.library.borrow_mut();
+            guard.as_mut().map(|lib| lib.set_slot_speed_percent(&slot_id, None))
+        };
+        match res {
+            Some(Ok(_)) => {
+                self.refresh_selected_slot();
+                (self.callbacks.toast)("Reset to base speed (× 1.0)");
+            }
+            Some(Err(e)) => (self.callbacks.show_error)(&e),
+            None => {}
         }
     }
 
@@ -1096,6 +1246,11 @@ impl AssetManager {
         // Populate controls without firing change handlers.
         self.updating_controls.set(true);
         let is_animated = entry.is_animated();
+        let speed_pct = entry.effective_speed_percent();
+        self.speed_row.set_subtitle(&logic::format_speed_label(speed_pct));
+        self.speed_minus_btn.set_sensitive(speed_pct > MIN_SPEED_PERCENT);
+        self.speed_plus_btn.set_sensitive(speed_pct < MAX_SPEED_PERCENT);
+        self.speed_reset_btn.set_sensitive(speed_pct != DEFAULT_SPEED_PERCENT);
         self.reactive_speed_switch.set_active(entry.is_reactive_speed());
         self.playback_group.set_visible(is_animated);
 

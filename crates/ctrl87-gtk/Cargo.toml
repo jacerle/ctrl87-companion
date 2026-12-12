@@ -15,6 +15,8 @@ path = "src/main.rs"
 ctrl87-core.workspace = true
 gtk4 = { version = "0.9", features = ["v4_12"] }
 libadwaita = { version = "0.7", features = ["v1_5"] }
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

@@ -51,6 +51,14 @@ pub const KEY_LABELS_FILE: &str = "key_labels.bin";
 pub const SLOTS_DIR: &str = "slots";
 /// Subdirectory holding preserved original custom media files so import options can be adjusted later.
 pub const MEDIA_DIR: &str = "media";
+/// Minimum supported animation playback speed override percentage (`20%` = `0.2×`).
+pub const MIN_SPEED_PERCENT: u16 = 20;
+/// Maximum supported animation playback speed override percentage (`400%` = `4.0×`).
+pub const MAX_SPEED_PERCENT: u16 = 400;
+/// Default animation playback speed percentage (`100%` = `1.0×`).
+pub const DEFAULT_SPEED_PERCENT: u16 = 100;
+/// Minimum per-frame delay in milliseconds produced by playback speed scaling.
+pub const MIN_SCALED_DELAY_MS: u16 = 16;
 
 /// Metadata for a saved, untouched 1 MiB **Stock Backup**.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +136,9 @@ pub struct SlotEntry {
     /// Optional non-destructive colour theme override (`Rgb565` and `Rgb888` slots only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_override: Option<ColorOverride>,
+    /// Optional non-destructive playback speed override as a percentage of base speed (`100` = `1.0×`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_percent: Option<u16>,
 }
 impl SlotEntry {
     /// Exact packed byte cost of this slot when enabled (24 B descriptor + pixel frames + optional order/delay tables).
@@ -150,6 +161,15 @@ impl SlotEntry {
     #[must_use]
     pub const fn is_reactive_speed(&self) -> bool {
         self.flags & FLAG_REACTIVE_SPEED != 0
+    }
+
+    /// Effective playback speed percentage (`100` = `1.0×` when unset).
+    #[must_use]
+    pub const fn effective_speed_percent(&self) -> u16 {
+        match self.speed_percent {
+            Some(p) => p,
+            None => DEFAULT_SPEED_PERCENT,
+        }
     }
 }
 
@@ -334,6 +354,7 @@ impl AssetLibrary {
                 data_file: rel,
                 import: None,
                 color_override: None,
+                speed_percent: None,
             });
         }
 
@@ -472,6 +493,7 @@ impl AssetLibrary {
                     data_file: rel,
                     import: None,
                     color_override: None,
+                    speed_percent: None,
                 },
             );
         }
@@ -483,6 +505,7 @@ impl AssetLibrary {
             } else if let Some(mut refreshed) = extracted_by_id.remove(&existing.id) {
                 refreshed.enabled = existing.enabled;
                 refreshed.color_override = existing.color_override;
+                refreshed.speed_percent = existing.speed_percent;
                 slots.push(refreshed);
             }
         }
@@ -540,7 +563,8 @@ impl AssetLibrary {
         Ok(Some(KeyLabelsData::from_bytes(&bytes)?))
     }
 
-    /// Loads one **Display Slot**'s binary frames from disk, applying any configured [`ColorOverride`] non-destructively.
+    /// Loads one **Display Slot**'s binary frames from disk, applying any configured [`ColorOverride`]
+    /// and playback speed override non-destructively.
     pub fn load_slot(&self, entry: &SlotEntry) -> Result<DisplaySlot> {
         let path = resolve_relative_path(&self.dir, &entry.data_file)?;
         let raw = std::fs::read(&path)
@@ -549,14 +573,21 @@ impl AssetLibrary {
             Some(cfg) => recolor_slot_frame_data(entry.encoding, &raw, cfg),
             None => raw,
         };
+        let (default_delay_ms, delays_ms) = match entry.speed_percent {
+            Some(pct) if pct != DEFAULT_SPEED_PERCENT && entry.is_animated() => (
+                scale_delay_ms(entry.default_delay_ms, pct),
+                entry.delays_ms.iter().map(|&d| scale_delay_ms(d, pct)).collect(),
+            ),
+            _ => (entry.default_delay_ms, entry.delays_ms.clone()),
+        };
         Ok(DisplaySlot {
             encoding: entry.encoding,
             flags: entry.flags,
             frame_count: entry.frame_count,
-            default_delay_ms: entry.default_delay_ms,
+            default_delay_ms,
             frame_data,
             frame_order: entry.frame_order.clone(),
-            delays_ms: entry.delays_ms.clone(),
+            delays_ms,
         })
     }
 
@@ -683,6 +714,7 @@ impl AssetLibrary {
             data_file: data_rel,
             import: Some(CustomImportMetadata { source_file: source_rel, options }),
             color_override: None,
+            speed_percent: None,
         };
 
         self.manifest.slots.push(entry.clone());
@@ -714,6 +746,9 @@ impl AssetLibrary {
         entry.default_delay_ms = imported.slot.default_delay_ms;
         entry.frame_order = imported.slot.frame_order;
         entry.delays_ms = imported.slot.delays_ms;
+        if !entry.is_animated() {
+            entry.speed_percent = None;
+        }
         entry.import = Some(CustomImportMetadata { source_file: source_rel, options });
         let updated = entry.clone();
 
@@ -746,6 +781,33 @@ impl AssetLibrary {
         if let Some(meta) = &mut entry.import {
             meta.options.reactive_speed = reactive_speed;
         }
+        let updated = entry.clone();
+        self.save_manifest()?;
+        Ok(updated)
+    }
+
+    /// Sets or clears the non-destructive playback speed override (`speed_percent`, where `100` = `1.0×`) on an
+    /// animated **Display Slot** and persists `manifest.json`.
+    pub fn set_slot_speed_percent(&mut self, id: &str, speed_percent: Option<u16>) -> Result<SlotEntry> {
+        let idx = self.find_slot_index(id)?;
+        let normalized = match speed_percent {
+            None | Some(DEFAULT_SPEED_PERCENT) => None,
+            Some(pct) => {
+                if !(MIN_SPEED_PERCENT..=MAX_SPEED_PERCENT).contains(&pct) {
+                    return Err(Error::Asset(format!(
+                        "speed_percent {pct} out of supported range ({MIN_SPEED_PERCENT}..={MAX_SPEED_PERCENT})"
+                    )));
+                }
+                if !self.manifest.slots[idx].is_animated() {
+                    return Err(Error::Asset(format!(
+                        "slot '{id}' is a static image; playback speed is only supported on animations"
+                    )));
+                }
+                Some(pct)
+            }
+        };
+        let entry = &mut self.manifest.slots[idx];
+        entry.speed_percent = normalized;
         let updated = entry.clone();
         self.save_manifest()?;
         Ok(updated)
@@ -884,6 +946,14 @@ impl AssetLibrary {
         for (index, entry) in self.manifest.slots.iter().enumerate() {
             if !seen_ids.insert(entry.id.as_str()) {
                 return Err(Error::Asset(format!("duplicate display slot id '{}'", entry.id)));
+            }
+            if let Some(pct) = entry.speed_percent
+                && !(MIN_SPEED_PERCENT..=MAX_SPEED_PERCENT).contains(&pct)
+            {
+                return Err(Error::Asset(format!(
+                    "slot '{}' has invalid speed_percent {pct} (expected {MIN_SPEED_PERCENT}..={MAX_SPEED_PERCENT})",
+                    entry.id
+                )));
             }
             let slot = self.load_slot(entry)?;
             slot.validate(index)?;
@@ -1025,6 +1095,15 @@ fn resolve_relative_path(base: &Path, rel: &str) -> Result<PathBuf> {
         return Err(Error::Asset(format!("manifest path is invalid: {rel}")));
     }
     Ok(base.join(clean))
+}
+
+fn scale_delay_ms(delay_ms: u16, speed_percent: u16) -> u16 {
+    if delay_ms == 0 || speed_percent == 0 {
+        return delay_ms;
+    }
+    let scaled = (u64::from(delay_ms) * 100 + u64::from(speed_percent) / 2) / u64::from(speed_percent);
+    let clamped = scaled.clamp(u64::from(MIN_SCALED_DELAY_MS), u64::from(u16::MAX));
+    u16::try_from(clamped).expect("clamped to u16::MAX")
 }
 
 fn remove_file_if_exists(path: &Path) -> Result<()> {

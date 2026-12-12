@@ -311,6 +311,8 @@ dependencies = [
  "ctrl87-core",
  "gtk4",
  "libadwaita",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

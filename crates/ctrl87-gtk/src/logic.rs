@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ctrl87_core::asset_library::{
-    AssetLibrary, BackupAndExtractReport, BudgetSummary, ExtractionStatus, LibrarySource, SlotEntry, StockBackupInfo,
+    AssetLibrary, BackupAndExtractReport, BudgetSummary, ExtractionStatus, LibrarySource, MAX_SPEED_PERCENT,
+    MIN_SPEED_PERCENT, SlotEntry, StockBackupInfo,
 };
 use ctrl87_core::asset_partition::{DisplaySlot, FLAG_MONO_GRADIENT, MAX_DISPLAY_SLOTS, MAX_SIZE, SlotEncoding};
 use ctrl87_core::assets::display::{self, COLS, Frame, ROWS};
@@ -15,6 +16,10 @@ use ctrl87_core::assets::extractor::{ExtractorRegistry, SlotOrigin};
 use ctrl87_core::assets::media::{DEFAULT_ANIMATION_DELAY_MS, DownscaleFilter, MediaImportOptions, ScaleMode};
 use ctrl87_core::flashmap;
 use ctrl87_core::write::WritePlan;
+use serde::{Deserialize, Serialize};
+
+/// Playback speed step size in percentage points (`10%` = `0.1×`).
+pub const SPEED_STEP_PERCENT: i32 = 10;
 
 /// Minimum animation timer delay in milliseconds so 0 ms delays never spin the main loop.
 pub const MIN_PREVIEW_DELAY_MS: u64 = 16;
@@ -526,6 +531,151 @@ pub fn is_flatpak() -> bool {
     Path::new("/.flatpak-info").exists()
 }
 
+/// Persisted UI preferences for the GTK frontend (last opened **Asset Library** and separate file-picker folders).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_field_names)]
+pub struct AppState {
+    /// Last opened, created, or extracted **Asset Library** directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_dir: Option<PathBuf>,
+    /// Last directory used when importing custom media (`PNG`/`GIF`/`APNG`/`JPEG`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_dir: Option<PathBuf>,
+    /// Last directory used when choosing a wallpaper image for accent colour matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallpaper_dir: Option<PathBuf>,
+}
+
+impl AppState {
+    /// Loads persisted UI state from `path`, falling back to [`Self::default`] if missing or invalid.
+    #[must_use]
+    pub fn load(path: &Path) -> Self {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    /// Writes UI state to `path`, creating parent directories as needed.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        json.push('\n');
+        std::fs::write(path, json)
+    }
+
+    /// Records the most recently opened/created **Asset Library** directory.
+    pub fn set_library_dir(&mut self, dir: &Path) {
+        self.library_dir = Some(dir.to_path_buf());
+    }
+
+    /// Records the parent directory of a chosen custom media file, ignoring virtual single-file Flatpak portal dirs.
+    pub fn record_media_file(&mut self, file_path: &Path) {
+        if let Some(parent) = usable_parent_dir(file_path) {
+            self.media_dir = Some(parent);
+        }
+    }
+
+    /// Records the parent directory of a chosen wallpaper file, ignoring virtual single-file Flatpak portal dirs.
+    pub fn record_wallpaper_file(&mut self, file_path: &Path) {
+        if let Some(parent) = usable_parent_dir(file_path) {
+            self.wallpaper_dir = Some(parent);
+        }
+    }
+
+    /// Initial folder for the **Asset Library** folder picker, if the remembered folder exists.
+    #[must_use]
+    pub fn library_initial_folder(&self) -> Option<PathBuf> {
+        usable_existing_dir(self.library_dir.as_deref())
+    }
+
+    /// Initial folder for the **Add Media** file picker, if the remembered folder exists.
+    #[must_use]
+    pub fn media_initial_folder(&self) -> Option<PathBuf> {
+        usable_existing_dir(self.media_dir.as_deref())
+    }
+
+    /// Initial folder for the **Choose Wallpaper** file picker:
+    /// prefers the last-used wallpaper folder, then system wallpaper directories (e.g. `/usr/share/backgrounds`,
+    /// `/usr/share/wallpapers`), then `Pictures/Wallpapers`, then user backgrounds (`~/.local/share/backgrounds`),
+    /// then `Pictures`.
+    #[must_use]
+    pub fn wallpaper_initial_folder(
+        &self,
+        system_dirs: &[&Path],
+        pictures_dir: Option<&Path>,
+        user_backgrounds_dir: Option<&Path>,
+    ) -> Option<PathBuf> {
+        if let Some(saved) = usable_existing_dir(self.wallpaper_dir.as_deref()) {
+            return Some(saved);
+        }
+        for &sys_dir in system_dirs {
+            if sys_dir.is_dir() {
+                return Some(sys_dir.to_path_buf());
+            }
+        }
+        if let Some(pics) = pictures_dir {
+            let wallpapers = pics.join("Wallpapers");
+            if wallpapers.is_dir() {
+                return Some(wallpapers);
+            }
+        }
+        if let Some(user_bg) = user_backgrounds_dir
+            && user_bg.is_dir()
+        {
+            return Some(user_bg.to_path_buf());
+        }
+        pictures_dir.filter(|p| p.is_dir()).map(Path::to_path_buf)
+    }
+}
+
+/// Returns `dir` if it exists on disk and is not a virtual single-file Flatpak document-portal directory.
+fn usable_existing_dir(dir: Option<&Path>) -> Option<PathBuf> {
+    dir.filter(|d| d.is_dir() && !is_flatpak_doc_portal_dir(d)).map(Path::to_path_buf)
+}
+
+/// Returns `file_path`'s parent directory if it is non-empty and not a virtual Flatpak document-portal directory.
+fn usable_parent_dir(file_path: &Path) -> Option<PathBuf> {
+    let parent = file_path.parent()?;
+    if parent.as_os_str().is_empty() || is_flatpak_doc_portal_dir(parent) {
+        return None;
+    }
+    Some(parent.to_path_buf())
+}
+
+/// Returns `true` if `dir` is a Flatpak XDG document-portal mount (`/run/user/<uid>/doc` or `/run/user/<uid>/doc/<id>`).
+fn is_flatpak_doc_portal_dir(dir: &Path) -> bool {
+    let parts: Vec<&str> = dir.components().filter_map(|c| c.as_os_str().to_str()).collect();
+    // Matches ["/", "run", "user", "<uid>", "doc"] or ["/", "run", "user", "<uid>", "doc", "<hash>"]
+    parts.len() >= 5
+        && parts.len() <= 6
+        && parts[0] == "/"
+        && parts[1] == "run"
+        && parts[2] == "user"
+        && parts[4] == "doc"
+}
+
+/// Adjusts `current_percent` by `delta_steps` increments of [`SPEED_STEP_PERCENT`] (`0.1×`),
+/// clamped to `MIN_SPEED_PERCENT..=MAX_SPEED_PERCENT`.
+#[must_use]
+pub fn step_speed_percent(current_percent: u16, delta_steps: i32) -> u16 {
+    let next = i32::from(current_percent) + delta_steps * SPEED_STEP_PERCENT;
+    let clamped = next.clamp(i32::from(MIN_SPEED_PERCENT), i32::from(MAX_SPEED_PERCENT));
+    u16::try_from(clamped).expect("clamped to MIN_SPEED_PERCENT..=MAX_SPEED_PERCENT")
+}
+
+/// Formats a playback speed percentage for the UI (e.g. `120` → `"Base speed × 1.2"`).
+#[must_use]
+pub fn format_speed_label(speed_percent: u16) -> String {
+    let whole = speed_percent / 100;
+    let tenths = (speed_percent % 100) / 10;
+    format!("Base speed × {whole}.{tenths}")
+}
+
 /// Formats the pre-write confirmation summary shown to the user before erasing and programming flash.
 #[must_use]
 pub fn format_plan(
@@ -860,5 +1010,99 @@ mod tests {
         assert!(!second.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_state_round_trips_separate_folders_and_handles_missing_or_corrupt_files() {
+        let dir = std::env::temp_dir().join(format!("ctrl87-appstate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_path = dir.join("state.json");
+
+        // Missing file returns default empty state.
+        let empty = AppState::load(&state_path);
+        assert_eq!(empty, AppState::default());
+
+        // Corrupt JSON also falls back cleanly to default.
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(&state_path, "{not valid json").expect("write corrupt");
+        assert_eq!(AppState::load(&state_path), AppState::default());
+
+        // Recording library, media, and wallpaper folders keeps them strictly independent.
+        let lib_dir = dir.join("my-library");
+        let media_dir = dir.join("gifs");
+        let wall_dir = dir.join("wallpapers");
+        std::fs::create_dir_all(&lib_dir).expect("mkdir lib");
+        std::fs::create_dir_all(&media_dir).expect("mkdir media");
+        std::fs::create_dir_all(&wall_dir).expect("mkdir wall");
+
+        let mut st = AppState::default();
+        st.set_library_dir(&lib_dir);
+        st.record_media_file(&media_dir.join("rain.gif"));
+        st.record_wallpaper_file(&wall_dir.join("bg.png"));
+        st.save(&state_path).expect("save state");
+
+        let reloaded = AppState::load(&state_path);
+        assert_eq!(reloaded.library_dir.as_deref(), Some(lib_dir.as_path()));
+        assert_eq!(reloaded.media_dir.as_deref(), Some(media_dir.as_path()));
+        assert_eq!(reloaded.wallpaper_dir.as_deref(), Some(wall_dir.as_path()));
+
+        // Flatpak single-file doc-portal parent (/run/user/1000/doc/abc12345) must not overwrite a real folder.
+        let mut portal_st = reloaded.clone();
+        portal_st.record_wallpaper_file(Path::new("/run/user/1000/doc/deadbeef/shot.png"));
+        assert_eq!(portal_st.wallpaper_dir.as_deref(), Some(wall_dir.as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wallpaper_initial_folder_prefers_saved_then_system_then_user_wallpapers_then_pictures() {
+        let dir = std::env::temp_dir().join(format!("ctrl87-walldir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sys_bg = dir.join("sys-backgrounds");
+        let pics = dir.join("Pictures");
+        let pics_walls = pics.join("Wallpapers");
+        let user_bg = dir.join("user-backgrounds");
+        let saved = dir.join("CustomWalls");
+        std::fs::create_dir_all(&pics).expect("mkdir pics");
+
+        let st = AppState::default();
+        // Only Pictures exists -> falls back to Pictures.
+        assert_eq!(st.wallpaper_initial_folder(&[sys_bg.as_path()], Some(&pics), Some(&user_bg)), Some(pics.clone()));
+
+        // User backgrounds (~/.local/share/backgrounds) beats plain Pictures.
+        std::fs::create_dir_all(&user_bg).expect("mkdir user_bg");
+        assert_eq!(
+            st.wallpaper_initial_folder(&[sys_bg.as_path()], Some(&pics), Some(&user_bg)),
+            Some(user_bg.clone())
+        );
+
+        // Pictures/Wallpapers beats user backgrounds.
+        std::fs::create_dir_all(&pics_walls).expect("mkdir pics_walls");
+        assert_eq!(
+            st.wallpaper_initial_folder(&[sys_bg.as_path()], Some(&pics), Some(&user_bg)),
+            Some(pics_walls.clone())
+        );
+
+        // System wallpaper dir (/usr/share/backgrounds) beats user fallback dirs.
+        std::fs::create_dir_all(&sys_bg).expect("mkdir sys_bg");
+        assert_eq!(st.wallpaper_initial_folder(&[sys_bg.as_path()], Some(&pics), Some(&user_bg)), Some(sys_bg.clone()));
+
+        // Once a custom wallpaper dir is saved and exists -> prefers saved dir over everything.
+        std::fs::create_dir_all(&saved).expect("mkdir saved");
+        let st_saved = AppState { wallpaper_dir: Some(saved.clone()), ..AppState::default() };
+        assert_eq!(st_saved.wallpaper_initial_folder(&[sys_bg.as_path()], Some(&pics), Some(&user_bg)), Some(saved));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speed_stepping_and_formatting_respect_bounds_and_decimals() {
+        assert_eq!(step_speed_percent(100, 1), 110);
+        assert_eq!(step_speed_percent(100, -1), 90);
+        assert_eq!(step_speed_percent(400, 1), 400);
+        assert_eq!(step_speed_percent(20, -1), 20);
+        assert_eq!(format_speed_label(100), "Base speed × 1.0");
+        assert_eq!(format_speed_label(120), "Base speed × 1.2");
+        assert_eq!(format_speed_label(50), "Base speed × 0.5");
     }
 }

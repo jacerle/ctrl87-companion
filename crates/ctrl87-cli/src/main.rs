@@ -95,8 +95,8 @@ enum Command {
     },
     /// Flash a Bank B Asset Partition (from an Asset Library directory or a pre-packed `.bin` file).
     ///
-    /// Only changed 4 KiB sectors within 0x78000-0xED000 are written; Bank A and the loader exit sector (0xED000)
-    /// are never touched. The whole flash is saved first (--backup-to).
+    /// The rest of 0x78000-0xED000 after the pack is erased, and only changed 4 KiB sectors are written; Bank A and
+    /// the loader exit sector (0xED000) are never touched. The whole flash is saved first (--backup-to).
     FlashAssets {
         /// Path to an Asset Library directory or a pre-packed Asset Partition `.bin` file.
         source: PathBuf,

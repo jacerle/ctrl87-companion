@@ -3,6 +3,15 @@
 All notable user-facing changes to Ctrl87 Flasher are documented here.
 Each release section (`## [vX.Y.Z]`) is published automatically as the GitHub Release notes.
 
+## [v1.3.1] - 2026-12-13
+
+### Fixes
+
+- **Clean Bank B on Asset Partition writes:** Flashing an Asset Partition (`flash-assets`, `flash --assets`, or the
+  Asset Manager) now erases the rest of the partition after the new pack. Before, a pack shorter than the old bank B
+  contents left the end of the stock vendor firmware behind it. That was harmless for booting, but later flash dumps
+  still contained vendor code. Sectors that are already erased are still skipped.
+
 ## [v1.3.0] - 2026-12-12
 
 ### Highlights

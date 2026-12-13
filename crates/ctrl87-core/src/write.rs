@@ -75,14 +75,18 @@ pub fn plan_vendor_bank_b(current: &[u8], update_file: &[u8]) -> Result<WritePla
     Ok(plan)
 }
 
-/// Writes a validated `C87A` v1 **Asset Partition** into Bank B (`0x78000`–`0xED000`).
+/// Writes a validated `C87A` v1 **Asset Partition** into Bank B (`0x78000`–`0xED000`) and erases the rest of the
+/// partition, so no older content (such as vendor firmware) stays behind it.
 ///
 /// Refuses packs larger than 468 KiB (`0x75000` bytes) or with invalid headers/CRCs, never writes outside
 /// `0x78000`–`0xED000` (leaving `0xED000`–`0xEE000` untouched), and confirms via bootloader simulation that
 /// Bank A remains the boot bank.
 pub fn plan_asset_partition(current: &[u8], pack: &[u8]) -> Result<WritePlan> {
+    check_flash_len(current)?;
     validate_asset_partition_pack(pack)?;
-    let plan = plan_image(current, pack, ASSET_PARTITION.start)?;
+    let mut after = current.to_vec();
+    let region = stage_asset_partition(&mut after, pack)?;
+    let plan = finish_regions(current, after, &[region])?;
     debug_assert!(plan.runs.iter().all(|r| r.start >= ASSET_PARTITION.start && r.end <= ASSET_PARTITION.end));
     if plan.boot.boots != Some(Bank::A) {
         return Err(Error::WouldNotBoot(
@@ -93,7 +97,7 @@ pub fn plan_asset_partition(current: &[u8], pack: &[u8]) -> Result<WritePlan> {
 }
 
 /// Writes a Ctrl87 (or any ABIN) image into Bank A and a validated `C87A` v1 **Asset Partition** into Bank B
-/// (`0x78000`–`0xED000`) in one loader session.
+/// (`0x78000`–`0xED000`) in one loader session, erasing the rest of the partition as [`plan_asset_partition`] does.
 ///
 /// Keeps Bank A's RMK storage (`0x6E000`–`0x78000`) and the loader exit sector (`0xED000`–`0xEE000`) untouched,
 /// and confirms via bootloader simulation that Bank A boots.
@@ -105,7 +109,7 @@ pub fn plan_bank_a_and_assets(current: &[u8], image: &[u8], pack: &[u8]) -> Resu
 
     let mut after = current.to_vec();
     let region_a = stage_image(&mut after, &image[..header.image_len()], BANK_A.start)?;
-    let region_b = stage_image(&mut after, pack, ASSET_PARTITION.start)?;
+    let region_b = stage_asset_partition(&mut after, pack)?;
     let plan = finish_regions(current, after, &[region_a, region_b])?;
     debug_assert!(plan.runs.iter().all(|r| {
         (r.start >= BANK_A_IMAGE.start && r.end <= BANK_A_IMAGE.end)
@@ -127,6 +131,14 @@ fn validate_asset_partition_pack(pack: &[u8]) -> Result<()> {
     }
     AssetPartition::parse(pack)?;
     Ok(())
+}
+
+/// `pack` at the start of the Asset Partition, the rest of the partition erased. Only sectors that are not already
+/// erased end up in the plan's runs.
+fn stage_asset_partition(after: &mut [u8], pack: &[u8]) -> Result<Range<u32>> {
+    stage_image(after, pack, ASSET_PARTITION.start)?;
+    after[ASSET_PARTITION.start as usize + pack.len()..ASSET_PARTITION.end as usize].fill(0xFF);
+    Ok(ASSET_PARTITION)
 }
 
 /// Restores a full flash backup, except the boot area, which is never written.
@@ -384,6 +396,10 @@ mod tests {
         assert!(plan.runs.iter().all(|r| r.start >= ASSET_PARTITION.start && r.end <= ASSET_PARTITION.end));
 
         let dev = run(current.clone(), &plan);
+        // The old Bank B image (0x78000..0x7D040) is erased beyond the pack, up to the end of the partition.
+        let pack_end = ASSET_PARTITION.start as usize + pack.len();
+        assert!(dev.flash()[pack_end..ASSET_PARTITION.end as usize].iter().all(|&b| b == 0xFF));
+        assert_eq!(plan.runs, vec![0x78000..0x7E000]);
         // Re-planning against the already-flashed device produces an empty plan.
         let second = plan_asset_partition(dev.flash(), &pack).unwrap();
         assert!(second.is_empty());
@@ -478,6 +494,9 @@ mod tests {
 
         let dev = run(current, &plan);
         assert_eq!(dev.flash()[0x70000..0x70010], [0x77; 16]);
+        // The old vendor image in Bank B does not survive behind the pack.
+        let pack_end = ASSET_PARTITION.start as usize + pack.len();
+        assert!(dev.flash()[pack_end..ASSET_PARTITION.end as usize].iter().all(|&b| b == 0xFF));
         assert!(
             dev.flash()[LOADER_EXIT_SECTOR.start as usize..LOADER_EXIT_SECTOR.end as usize].iter().all(|&b| b == 0xFF)
         );

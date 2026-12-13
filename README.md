@@ -21,7 +21,7 @@ Early development. The `ctrl87` CLI can:
 - `ctrl87 enter-loader` / `ctrl87 leave-loader`: enter and leave the ROM loader.
 - `ctrl87 flash <image.bin>` / `ctrl87 flash --release <tag|latest>`: write a Ctrl87 firmware image (local file or GitHub release) into bank A (keymap storage and bank B are kept). Pass `--assets <library|pack.bin>` to also flash a Bank B **Asset Partition** in the same loader session.
 - `ctrl87 pack <library> -o <assets.bin>`: pack a local **Asset Library** directory into a binary Bank B **Asset Partition** (`C87A`, max 468 KiB) and print the per-slot budget summary.
-- `ctrl87 flash-assets <library|assets.bin>`: flash a Bank B **Asset Partition** (`0x78000`–`0xED000`) from an **Asset Library** directory or pre-packed `.bin` file without touching bank A or the loader exit sector (`0xED000`).
+- `ctrl87 flash-assets <library|assets.bin>`: flash a Bank B **Asset Partition** (`0x78000`–`0xED000`) from an **Asset Library** directory or pre-packed `.bin` file without touching bank A or the loader exit sector (`0xED000`). The rest of the partition after the new pack is erased, so nothing older (such as vendor firmware) stays behind it.
 - `ctrl87 releases`: list Ctrl87 firmware releases published on GitHub.
 - `ctrl87 install-vendor <0113.bin>`: install vendor firmware into bank B (warning: overwrites any Bank B **Asset Partition**; modern Ctrl87 firmware reads Lighting Tables, Key Labels, and Display Slots from the Bank B **Asset Partition** instead).
 - `ctrl87 restore <backup.bin>`: restore a full flash backup, except the boot area.

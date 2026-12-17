@@ -3,6 +3,14 @@
 All notable user-facing changes to Ctrl87 Flasher are documented here.
 Each release section (`## [vX.Y.Z]`) is published automatically as the GitHub Release notes.
 
+## [v1.4.0] - 2026-12-17
+
+### Highlights
+
+- **Live Keyboard Configuration Tab:** Added a new **Configuration** page to the GTK app that reads live settings over the Ctrl87 console before showing them and greys out all controls whenever the keyboard is disconnected, in ROM loader mode, running vendor firmware, or busy.
+  - **Show Key Labels on Display:** Toggle whether pressed key labels appear on the 16 × 12 dot-matrix display (saved to flash; handy to turn off when typing passwords).
+  - **Automatic Deep Sleep & Idle Timeout:** Toggle automatic battery deep sleep on or off and configure its idle timeout (`10–3600 s`).
+
 ## [v1.3.1] - 2026-12-13
 
 ### Fixes

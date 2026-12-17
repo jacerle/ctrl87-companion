@@ -15,6 +15,7 @@ use ctrl87_core::asset_partition::{DisplaySlot, FLAG_MONO_GRADIENT, MAX_DISPLAY_
 use ctrl87_core::assets::display::{self, COLS, Frame, ROWS};
 use ctrl87_core::assets::extractor::{ExtractorRegistry, SlotOrigin};
 use ctrl87_core::assets::media::{DEFAULT_ANIMATION_DELAY_MS, DownscaleFilter, MediaImportOptions, ScaleMode};
+use ctrl87_core::config::{DEEP_SLEEP_MAX_SECS, DEEP_SLEEP_MIN_SECS, DeepSleep, KeyboardConfig};
 use ctrl87_core::device::DeviceState;
 use ctrl87_core::flashmap;
 use ctrl87_core::write::WritePlan;
@@ -27,6 +28,137 @@ pub const SPEED_STEP_PERCENT: i32 = 10;
 pub const MIN_PREVIEW_DELAY_MS: u64 = 16;
 /// Default tint colour for monochrome slots without `FLAG_MONO_GRADIENT`.
 const MONO_TINT: [u8; 3] = [0x60, 0xE0, 0xFF];
+
+/// Pure UI state machine for the Configuration page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigViewState {
+    /// Keyboard state is unknown or incompatible with live console configuration.
+    Unavailable {
+        /// Human-readable reason shown in the status row.
+        reason: String,
+    },
+    /// Reading current settings from the keyboard console.
+    Loading,
+    /// Live settings have been read from the keyboard.
+    Ready {
+        /// Last confirmed settings reported by the keyboard.
+        config: KeyboardConfig,
+        /// `true` while a write command is in flight.
+        applying: bool,
+    },
+}
+
+impl ConfigViewState {
+    /// Maps a `device::detect()` outcome to the corresponding Configuration page state.
+    #[must_use]
+    pub fn from_detection(result: &Result<DeviceState, Error>) -> Self {
+        match result {
+            Ok(DeviceState::Ctrl87 { .. }) => Self::Loading,
+            Ok(DeviceState::NotFound) => Self::Unavailable {
+                reason: String::from("Connect a keyboard running Ctrl87 firmware to view or change configuration."),
+            },
+            Ok(DeviceState::Vendor { .. }) => Self::Unavailable {
+                reason: String::from(
+                    "Live configuration requires Ctrl87 firmware (vendor firmware is currently running).",
+                ),
+            },
+            Ok(DeviceState::InLoader) => Self::Unavailable {
+                reason: String::from("Keyboard is in ROM loader mode. Leave loader to view or change configuration."),
+            },
+            Err(Error::UsbPermission(_)) => Self::Unavailable {
+                reason: String::from("USB permission denied. Install the udev rules to access the keyboard."),
+            },
+            Err(other) => Self::Unavailable { reason: format!("Unable to detect keyboard: {other}") },
+        }
+    }
+}
+
+/// Pure UI presentation for every control on the Configuration page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ConfigControlsState {
+    /// Subtitle shown on the status row.
+    pub status_subtitle: String,
+    /// Symbolic icon name for the status row prefix.
+    pub status_icon: &'static str,
+    /// Whether the Refresh button is sensitive.
+    pub refresh_sensitive: bool,
+    /// Whether the "Show Key Labels on Display" switch is sensitive.
+    pub display_labels_sensitive: bool,
+    /// Active state of the "Show Key Labels on Display" switch.
+    pub display_labels_active: bool,
+    /// Whether the "Automatic Deep Sleep" switch is sensitive.
+    pub deep_sleep_switch_sensitive: bool,
+    /// Active state of the "Automatic Deep Sleep" switch.
+    pub deep_sleep_switch_active: bool,
+    /// Whether the "Idle Timeout (seconds)" spin row is sensitive.
+    pub deep_sleep_timeout_sensitive: bool,
+    /// Value shown in the "Idle Timeout (seconds)" spin row.
+    pub deep_sleep_timeout_secs: u16,
+}
+
+impl ConfigControlsState {
+    /// Derives all widget sensitivity and value states from [`ConfigViewState`], `last_deep_sleep_secs`, and
+    /// `global_busy`.
+    #[must_use]
+    pub fn from_state(state: &ConfigViewState, last_deep_sleep_secs: u16, global_busy: bool) -> Self {
+        let clamped_last = last_deep_sleep_secs.clamp(DEEP_SLEEP_MIN_SECS, DEEP_SLEEP_MAX_SECS);
+        match state {
+            ConfigViewState::Unavailable { reason } => Self {
+                status_subtitle: reason.clone(),
+                status_icon: "dialog-warning-symbolic",
+                refresh_sensitive: !global_busy,
+                display_labels_sensitive: false,
+                display_labels_active: false,
+                deep_sleep_switch_sensitive: false,
+                deep_sleep_switch_active: false,
+                deep_sleep_timeout_sensitive: false,
+                deep_sleep_timeout_secs: clamped_last,
+            },
+            ConfigViewState::Loading => Self {
+                status_subtitle: String::from("Reading settings from keyboard…"),
+                status_icon: "input-keyboard-symbolic",
+                refresh_sensitive: false,
+                display_labels_sensitive: false,
+                display_labels_active: false,
+                deep_sleep_switch_sensitive: false,
+                deep_sleep_switch_active: false,
+                deep_sleep_timeout_sensitive: false,
+                deep_sleep_timeout_secs: clamped_last,
+            },
+            ConfigViewState::Ready { config, applying } => {
+                let editable = !*applying && !global_busy;
+                let any_known = config.display_key_labels.is_some() || config.deep_sleep.is_some();
+                let (status_subtitle, status_icon) = if *applying {
+                    (String::from("Applying setting to keyboard…"), "input-keyboard-symbolic")
+                } else if any_known {
+                    (String::from("Connected — live settings loaded"), "emblem-ok-symbolic")
+                } else {
+                    (
+                        String::from("Connected — firmware did not report configurable settings"),
+                        "dialog-warning-symbolic",
+                    )
+                };
+                let deep_sleep_active = matches!(config.deep_sleep, Some(DeepSleep::AfterSeconds(_)));
+                let deep_sleep_timeout_secs = match config.deep_sleep {
+                    Some(DeepSleep::AfterSeconds(secs)) => secs.clamp(DEEP_SLEEP_MIN_SECS, DEEP_SLEEP_MAX_SECS),
+                    _ => clamped_last,
+                };
+                Self {
+                    status_subtitle,
+                    status_icon,
+                    refresh_sensitive: editable,
+                    display_labels_sensitive: editable && config.display_key_labels.is_some(),
+                    display_labels_active: config.display_key_labels.unwrap_or(false),
+                    deep_sleep_switch_sensitive: editable && config.deep_sleep.is_some(),
+                    deep_sleep_switch_active: deep_sleep_active,
+                    deep_sleep_timeout_sensitive: editable && deep_sleep_active,
+                    deep_sleep_timeout_secs,
+                }
+            }
+        }
+    }
+}
 
 /// Visual tone for the keyboard connection status row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1207,5 +1339,121 @@ mod tests {
         assert_eq!(err.tone, DeviceStatusTone::Disconnected);
         assert!(!err.show_leave_loader);
         assert!(err.subtitle.starts_with("Error:"));
+    }
+
+    #[test]
+    fn config_view_state_from_detection_covers_all_device_states() {
+        assert_eq!(
+            ConfigViewState::from_detection(&Ok(DeviceState::Ctrl87 { version: Some("M4 0.56".into()) })),
+            ConfigViewState::Loading
+        );
+
+        for (res, expected_substr) in [
+            (Ok(DeviceState::NotFound), "Connect a keyboard"),
+            (Ok(DeviceState::Vendor { version: "1.13".into() }), "vendor firmware"),
+            (Ok(DeviceState::InLoader), "ROM loader"),
+            (Err(Error::UsbPermission("1209:0001".into())), "udev rules"),
+            (Err(Error::SeveralDevices), "Unable to detect keyboard"),
+        ] {
+            match ConfigViewState::from_detection(&res) {
+                ConfigViewState::Unavailable { reason } => {
+                    assert!(reason.contains(expected_substr), "expected {expected_substr:?} in {reason:?}");
+                }
+                other => panic!("expected Unavailable, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn config_controls_grey_out_when_unavailable_loading_applying_or_busy() {
+        let ready_both = ConfigViewState::Ready {
+            config: KeyboardConfig { display_key_labels: Some(true), deep_sleep: Some(DeepSleep::AfterSeconds(300)) },
+            applying: false,
+        };
+
+        // Unavailable: all editable controls greyed out, refresh enabled unless global_busy.
+        let unavail = ConfigControlsState::from_state(
+            &ConfigViewState::Unavailable { reason: "disconnected".into() },
+            600,
+            false,
+        );
+        assert!(!unavail.display_labels_sensitive);
+        assert!(!unavail.deep_sleep_switch_sensitive);
+        assert!(!unavail.deep_sleep_timeout_sensitive);
+        assert!(unavail.refresh_sensitive);
+
+        let unavail_busy =
+            ConfigControlsState::from_state(&ConfigViewState::Unavailable { reason: "disconnected".into() }, 600, true);
+        assert!(!unavail_busy.refresh_sensitive);
+
+        // Loading: everything greyed out including refresh.
+        let loading = ConfigControlsState::from_state(&ConfigViewState::Loading, 600, false);
+        assert!(!loading.refresh_sensitive);
+        assert!(!loading.display_labels_sensitive);
+        assert!(!loading.deep_sleep_switch_sensitive);
+        assert!(!loading.deep_sleep_timeout_sensitive);
+
+        // Applying: everything greyed out.
+        let applying = ConfigControlsState::from_state(
+            &ConfigViewState::Ready {
+                config: KeyboardConfig {
+                    display_key_labels: Some(true),
+                    deep_sleep: Some(DeepSleep::AfterSeconds(300)),
+                },
+                applying: true,
+            },
+            600,
+            false,
+        );
+        assert!(!applying.refresh_sensitive);
+        assert!(!applying.display_labels_sensitive);
+        assert!(!applying.deep_sleep_switch_sensitive);
+        assert!(!applying.deep_sleep_timeout_sensitive);
+
+        // Global busy while Ready: everything greyed out.
+        let busy = ConfigControlsState::from_state(&ready_both, 600, true);
+        assert!(!busy.refresh_sensitive);
+        assert!(!busy.display_labels_sensitive);
+        assert!(!busy.deep_sleep_switch_sensitive);
+        assert!(!busy.deep_sleep_timeout_sensitive);
+
+        // Ready with both settings known and deep sleep enabled.
+        let live = ConfigControlsState::from_state(&ready_both, 600, false);
+        assert!(live.refresh_sensitive);
+        assert!(live.display_labels_sensitive);
+        assert!(live.display_labels_active);
+        assert!(live.deep_sleep_switch_sensitive);
+        assert!(live.deep_sleep_switch_active);
+        assert!(live.deep_sleep_timeout_sensitive);
+        assert_eq!(live.deep_sleep_timeout_secs, 300);
+
+        // Ready with deep sleep Off: switch enabled & off, timeout spin disabled, preserves last_deep_sleep_secs.
+        let sleep_off = ConfigControlsState::from_state(
+            &ConfigViewState::Ready {
+                config: KeyboardConfig { display_key_labels: Some(false), deep_sleep: Some(DeepSleep::Off) },
+                applying: false,
+            },
+            420,
+            false,
+        );
+        assert!(sleep_off.display_labels_sensitive);
+        assert!(!sleep_off.display_labels_active);
+        assert!(sleep_off.deep_sleep_switch_sensitive);
+        assert!(!sleep_off.deep_sleep_switch_active);
+        assert!(!sleep_off.deep_sleep_timeout_sensitive);
+        assert_eq!(sleep_off.deep_sleep_timeout_secs, 420);
+
+        // Ready with missing options: only known option is enabled.
+        let partial = ConfigControlsState::from_state(
+            &ConfigViewState::Ready {
+                config: KeyboardConfig { display_key_labels: Some(true), deep_sleep: None },
+                applying: false,
+            },
+            600,
+            false,
+        );
+        assert!(partial.display_labels_sensitive);
+        assert!(!partial.deep_sleep_switch_sensitive);
+        assert!(!partial.deep_sleep_timeout_sensitive);
     }
 }

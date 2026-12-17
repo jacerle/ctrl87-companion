@@ -11,6 +11,7 @@
 //! - [`stage`]: the RAM loader the ROM runs, obtained from NationalChip's flash tool.
 //! - [`xloader`]: the chip's USB boot ROM protocol, a [`api::Transport`] over USB.
 //! - [`ops`]: whole operations (full dump, leaving the loader) with progress and cancellation.
+//! - [`config`]: reading and writing live keyboard settings over the Ctrl87 CDC-ACM console.
 //! - [`device`]: finding the keyboard and restarting it into the loader.
 //! - [`profile`]: the CTRL87 as an [`api::KeyboardProfile`].
 //! - [`udev`]: the Linux udev rules the keyboard needs.
@@ -25,6 +26,7 @@ pub mod api;
 pub mod asset_library;
 pub mod asset_partition;
 pub mod assets;
+pub mod config;
 pub mod device;
 pub mod error;
 pub mod flashmap;

@@ -8,7 +8,7 @@
 //! The 2.4 GHz dongle (`36b0:2002`) is never touched: a bad write there cannot be recovered.
 
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 use nusb::MaybeFuture;
@@ -33,7 +33,7 @@ const VENDOR_REPORT_DESCRIPTOR: [u8; 34] = [
 const VENDOR_ENTER_LOADER: u8 = 0xF0;
 const VENDOR_REPORT_LEN: usize = 64;
 const LOADER_APPEARS: Duration = Duration::from_secs(5);
-const CONSOLE_REPLY: Duration = Duration::from_millis(1500);
+pub(crate) const CONSOLE_REPLY: Duration = Duration::from_millis(1500);
 
 /// How to enter the loader by hand.
 pub const MANUAL_ENTRY: &str = "Unplug the keyboard and switch it off. Then hold Esc while plugging it in (Ctrl87 \
@@ -211,7 +211,7 @@ fn console_port() -> Result<String> {
     }
 }
 
-fn open_console() -> Result<Box<dyn serialport::SerialPort>> {
+pub(crate) fn open_console() -> Result<Box<dyn serialport::SerialPort>> {
     let port = console_port()?;
     serialport::new(&port, 115_200).timeout(Duration::from_millis(100)).open().map_err(|e| match e.kind {
         serialport::ErrorKind::Io(std::io::ErrorKind::PermissionDenied) => {
@@ -221,11 +221,13 @@ fn open_console() -> Result<Box<dyn serialport::SerialPort>> {
     })
 }
 
-/// Asks the console's `info` for the version (its version line is `<version>; sysclk …` or `<version>; stack …`).
-fn console_version() -> Result<Option<String>> {
-    let mut port = open_console()?;
+pub(crate) fn console_query<T>(
+    port: &mut dyn serialport::SerialPort,
+    cmd: &str,
+    parse: impl Fn(&str) -> Option<T>,
+) -> Result<Option<T>> {
     let _ = port.clear(serialport::ClearBuffer::Input);
-    port.write_all(b"info\r").map_err(|e| Error::Usb(format!("console: {e}")))?;
+    port.write_all(cmd.as_bytes()).map_err(|e| Error::Usb(format!("console: {e}")))?;
     let deadline = Instant::now() + CONSOLE_REPLY;
     let mut text = Vec::new();
     let mut buf = [0u8; 512];
@@ -235,11 +237,17 @@ fn console_version() -> Result<Option<String>> {
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(e) => return Err(Error::Usb(format!("console: {e}"))),
         }
-        if let Some(v) = parse_info_version(&String::from_utf8_lossy(&text)) {
+        if let Some(v) = parse(&String::from_utf8_lossy(&text)) {
             return Ok(Some(v));
         }
     }
     Ok(None)
+}
+
+/// Asks the console's `info` for the version (its version line is `<version>; sysclk …` or `<version>; stack …`).
+fn console_version() -> Result<Option<String>> {
+    let mut port = open_console()?;
+    console_query(&mut *port, "info\r", parse_info_version)
 }
 
 fn parse_info_version(text: &str) -> Option<String> {

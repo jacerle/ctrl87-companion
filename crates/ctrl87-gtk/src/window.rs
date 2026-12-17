@@ -7,6 +7,8 @@ use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ctrl87_core::api::CancelToken;
+use ctrl87_core::config::DeepSleep;
+use ctrl87_core::device::DeviceState;
 use ctrl87_core::flashmap::FLASH_SIZE;
 use ctrl87_core::releases::Release;
 use ctrl87_core::{Error, abin, udev};
@@ -15,6 +17,7 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::assets_view::{AssetManager, AssetManagerCallbacks};
+use crate::config_view::ConfigView;
 use crate::logic::{DeviceStatusDisplay, DeviceStatusTone};
 use crate::setup_dialog::SetupWizard;
 use crate::worker::{self, UiEvent, WriteOutcome, WriteTarget};
@@ -42,6 +45,8 @@ struct UiState {
     release_model: gtk4::StringList,
     release_combo: adw::ComboRow,
     flash_release_btn: gtk4::Button,
+    // Configuration tab
+    config_view: Rc<ConfigView>,
     // Asset Manager tab & Guided Setup wizard
     asset_manager: RefCell<Option<Rc<AssetManager>>>,
     active_wizard: RefCell<Option<Rc<SetupWizard>>>,
@@ -61,6 +66,7 @@ impl UiState {
             self.progress_label.set_label(label);
             self.progress_bar.set_fraction(0.0);
         }
+        self.config_view.set_global_busy(busy);
         if let Some(mgr) = self.asset_manager.borrow().as_ref() {
             mgr.sync_busy();
         }
@@ -68,6 +74,7 @@ impl UiState {
 
     fn set_guided_busy(&self, busy: bool) {
         self.busy.set(busy);
+        self.config_view.set_global_busy(busy);
         if let Some(mgr) = self.asset_manager.borrow().as_ref() {
             mgr.sync_busy();
         }
@@ -115,7 +122,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Ctrl87 Flasher")
-        .default_width(820)
+        .default_width(880)
         .default_height(700)
         .build();
 
@@ -252,6 +259,15 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     flash_page.add(&other_writes_group);
     stack.add_titled_with_icon(&flash_page, Some("flash"), "Flash", "system-software-install-symbolic");
 
+    // --- Configuration page ---
+    let config_view = ConfigView::new(tx.clone());
+    stack.add_titled_with_icon(
+        &config_view.root,
+        Some("configuration"),
+        "Configuration",
+        "preferences-system-symbolic",
+    );
+
     // --- Bottom progress bar ---
     let progress_label = gtk4::Label::builder().halign(gtk4::Align::Start).hexpand(true).build();
     let cancel_btn = gtk4::Button::builder().label("Cancel").css_classes(["destructive-action"]).build();
@@ -300,6 +316,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         release_model,
         release_combo,
         flash_release_btn: flash_release_btn.clone(),
+        config_view,
         asset_manager: RefCell::new(None),
         active_wizard: RefCell::new(None),
     });
@@ -347,6 +364,12 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         glib::ControlFlow::Continue
     });
 
+    if let Ok(page) = std::env::var("CTRL87_SCREENSHOT_PAGE")
+        && !page.is_empty()
+    {
+        stack.set_visible_child_name(&page);
+    }
+
     // Initial device detection on startup.
     worker::spawn_detect(state.tx.clone());
 
@@ -372,6 +395,14 @@ fn connect_signals(
     let st = Rc::clone(state);
     refresh_btn.connect_clicked(move |_| {
         st.set_device_status(&DeviceStatusDisplay::checking());
+        st.config_view.set_loading();
+        worker::spawn_detect(st.tx.clone());
+    });
+
+    let st = Rc::clone(state);
+    state.config_view.connect_refresh(move || {
+        st.set_device_status(&DeviceStatusDisplay::checking());
+        st.config_view.set_loading();
         worker::spawn_detect(st.tx.clone());
     });
 
@@ -596,6 +627,38 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
                 Err(_) => {}
             }
             state.set_device_status(&DeviceStatusDisplay::from_detection(&res));
+            state.config_view.on_detection(&res);
+            if matches!(res, Ok(DeviceState::Ctrl87 { .. })) {
+                worker::spawn_read_config(state.tx.clone());
+            }
+        }
+        UiEvent::ConfigLoaded(res) => {
+            if let Err(Error::UsbPermission(_)) = &res {
+                state.udev_banner.set_revealed(true);
+            }
+            state.config_view.on_config_loaded(res);
+        }
+        UiEvent::DisplayLabelsSaved(res) => {
+            if let Err(Error::UsbPermission(_)) = &res {
+                state.udev_banner.set_revealed(true);
+            }
+            match state.config_view.on_display_labels_saved(res) {
+                Ok(enabled) => {
+                    let label = if enabled { "enabled" } else { "disabled" };
+                    state.toast(&format!("Display key labels {label}"));
+                }
+                Err(e) => state.show_error(&e),
+            }
+        }
+        UiEvent::DeepSleepSaved(res) => {
+            if let Err(Error::UsbPermission(_)) = &res {
+                state.udev_banner.set_revealed(true);
+            }
+            match state.config_view.on_deep_sleep_saved(res) {
+                Ok(DeepSleep::Off) => state.toast("Automatic deep sleep disabled"),
+                Ok(DeepSleep::AfterSeconds(secs)) => state.toast(&format!("Automatic deep sleep set to {secs} s")),
+                Err(e) => state.show_error(&e),
+            }
         }
         UiEvent::Status(msg) => {
             if let Some(wiz) = state.active_wizard.borrow().as_ref() {

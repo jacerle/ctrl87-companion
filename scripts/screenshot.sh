@@ -31,4 +31,5 @@ exec xvfb-run -a -s "-screen 0 1280x900x24" \
     --env=GDK_BACKEND=x11 \
     --env=GSK_RENDERER=cairo \
     --env=CTRL87_SCREENSHOT_DIR="${OUT_DIR}" \
+    ${CTRL87_SCREENSHOT_PAGE:+--env="CTRL87_SCREENSHOT_PAGE=${CTRL87_SCREENSHOT_PAGE}"} \
     org.gnome.Sdk//51

@@ -1,6 +1,7 @@
 //! `ctrl87-flasher`: GTK 4 / libadwaita frontend for `ctrl87-core`.
 
 mod assets_view;
+mod config_view;
 mod logic;
 mod setup_dialog;
 mod window;
@@ -78,7 +79,11 @@ fn schedule_screenshots(
             app_c.quit();
             return;
         }
-        let light_path = out_dir.join("keyboard-light.png");
+        let page_prefix = std::env::var("CTRL87_SCREENSHOT_PAGE")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| String::from("keyboard"));
+        let light_path = out_dir.join(format!("{page_prefix}-light.png"));
         if let Err(e) = capture_window_png(&win_c, &light_path) {
             eprintln!("light screenshot failed: {e}");
             failed.set(true);
@@ -90,7 +95,7 @@ fn schedule_screenshots(
         let app_d = app_c.clone();
         let win_d = win_c.clone();
         glib::timeout_add_local_once(Duration::from_millis(250), move || {
-            let dark_path = out_dir.join("keyboard-dark.png");
+            let dark_path = out_dir.join(format!("{page_prefix}-dark.png"));
             if let Err(e) = capture_window_png(&win_d, &dark_path) {
                 eprintln!("dark screenshot failed: {e}");
                 failed.set(true);

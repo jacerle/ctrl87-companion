@@ -6,6 +6,7 @@ use std::sync::mpsc::{self, Sender, SyncSender};
 use ctrl87_core::api::{CancelToken, KeyboardProfile, Phase, Progress};
 use ctrl87_core::asset_library::{self, AssetLibrary, BackupAndExtractReport, ExtractResult, StockBackupInfo};
 use ctrl87_core::assets::extractor::ExtractorRegistry;
+use ctrl87_core::config::{self, DeepSleep, KeyboardConfig};
 use ctrl87_core::device::{self, DeviceState};
 use ctrl87_core::flashmap::FLASH_SIZE;
 use ctrl87_core::profile::Ctrl87;
@@ -57,6 +58,12 @@ pub enum WriteOutcome {
 pub enum UiEvent {
     /// Device detection completed.
     Detected(Result<DeviceState>),
+    /// Live keyboard configuration read completed.
+    ConfigLoaded(Result<KeyboardConfig>),
+    /// Display key labels update completed.
+    DisplayLabelsSaved(Result<bool>),
+    /// Automatic deep sleep update completed.
+    DeepSleepSaved(Result<DeepSleep>),
     /// Status message / phase update while busy.
     Status(String),
     /// Progress update (`phase_label`, `fraction 0.0..=1.0`).
@@ -135,6 +142,27 @@ fn github_source() -> GitHubReleases {
 pub fn spawn_detect(tx: Sender<UiEvent>) {
     std::thread::spawn(move || {
         let _ = tx.send(UiEvent::Detected(device::detect()));
+    });
+}
+
+/// Reads live keyboard configuration over the Ctrl87 CDC-ACM console on a background thread.
+pub fn spawn_read_config(tx: Sender<UiEvent>) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::ConfigLoaded(config::read_config()));
+    });
+}
+
+/// Updates display key label visibility on the keyboard over the CDC-ACM console.
+pub fn spawn_set_display_labels(tx: Sender<UiEvent>, enabled: bool) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::DisplayLabelsSaved(config::set_display_key_labels(enabled)));
+    });
+}
+
+/// Updates automatic deep sleep configuration on the keyboard over the CDC-ACM console.
+pub fn spawn_set_deep_sleep(tx: Sender<UiEvent>, setting: DeepSleep) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::DeepSleepSaved(config::set_deep_sleep(setting)));
     });
 }
 

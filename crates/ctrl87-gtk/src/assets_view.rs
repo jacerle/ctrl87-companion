@@ -35,6 +35,8 @@ pub struct AssetManagerCallbacks {
     pub toast: Rc<dyn Fn(&str)>,
     /// Starts the mandatory pre-write backup + Bank B-only flash flow for the packed `C87A` bytes.
     pub flash_bank_b: Rc<dyn Fn(Vec<u8>)>,
+    /// Notifies the main window of enabled Display Slot names whenever the library loads or changes.
+    pub on_slots_changed: Rc<dyn Fn(Vec<String>)>,
 }
 
 /// Controller and widget handles for the standalone **Asset Manager** tab.
@@ -1049,6 +1051,13 @@ impl AssetManager {
         self.refresh_header();
         self.refresh_slot_list();
         self.refresh_budget();
+        let names = self
+            .library
+            .borrow()
+            .as_ref()
+            .map(|lib| lib.manifest().slots.iter().filter(|s| s.enabled).map(|s| s.name.clone()).collect())
+            .unwrap_or_default();
+        (self.callbacks.on_slots_changed)(names);
         if self.selected_slot_id.borrow().is_some() {
             self.refresh_selected_slot();
         }

@@ -12,6 +12,10 @@ use ctrl87_core::asset_partition::{self, AssetPartition, SlotEncoding};
 use ctrl87_core::assets::extractor::ExtractorRegistry;
 use ctrl87_core::assets::media::{DownscaleFilter, MediaImportOptions, ScaleMode};
 use ctrl87_core::assets::{Fw113Source, display, lighting};
+use ctrl87_core::config::{
+    self, BatteryChargeState, CrashLogStatus, DeepSleep, LogoMode, PerKeyColors, SlowSleepMode, WirelessOutput,
+    ZoneColour,
+};
 use ctrl87_core::flashmap::{self, BANK_A_IMAGE, BANK_B, Bank, FLASH_SIZE};
 use ctrl87_core::profile::Ctrl87;
 use ctrl87_core::releases::{self, DEFAULT_REPO, GitHubReleases, ReleaseSource};
@@ -181,6 +185,120 @@ enum Command {
         #[arg(long)]
         reactive_speed: bool,
     },
+    /// Show connected keyboard firmware build, stack headroom, USB state, and compiled diagnostic features.
+    Info,
+    /// Read or update live keyboard configuration over the Ctrl87 CDC-ACM console.
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigCommand>,
+    },
+    /// Show battery & wireless status, switch active output, or start wireless pairing.
+    Wireless {
+        #[command(subcommand)]
+        action: Option<WirelessCommand>,
+    },
+    /// Inspect or clear the keyboard crash log.
+    Crash {
+        /// Dismiss the crash alert (`crash clear`).
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Inspect RMK keymap storage or erase all Vial changes (`keymap reset`).
+    Keymap {
+        /// Erase stored layers, macros, combos, tap-dance, and Vial settings, then reboot the keyboard.
+        #[arg(long)]
+        reset: bool,
+        /// Skip the interactive confirmation prompt when resetting.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Show all live keyboard settings (default).
+    Show,
+    /// Configure the 16x12 dot-matrix display.
+    Display {
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        #[arg(long, conflicts_with = "on")]
+        off: bool,
+        #[arg(long)]
+        slot: Option<u8>,
+        #[arg(long)]
+        level: Option<u8>,
+        #[arg(long)]
+        speed: Option<u8>,
+        #[arg(long, conflicts_with = "rainbow")]
+        colour: Option<u8>,
+        #[arg(long, conflicts_with = "colour")]
+        rainbow: bool,
+        #[arg(long, value_parser = ["on", "off"])]
+        labels: Option<String>,
+    },
+    /// Configure the 5 Esc logo LEDs (LEDs 0-4).
+    Logo {
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        #[arg(long, conflicts_with = "on")]
+        off: bool,
+        #[arg(long)]
+        mode: Option<u8>,
+        #[arg(long)]
+        level: Option<u8>,
+        #[arg(long)]
+        speed: Option<u8>,
+        #[arg(long, conflicts_with = "rainbow")]
+        colour: Option<u8>,
+        #[arg(long, conflicts_with = "colour")]
+        rainbow: bool,
+    },
+    /// Configure power, deep sleep, idle clock scaling, and lighting idle dim/off timers.
+    Power {
+        /// Automatic deep sleep (`off` or `10..3600` seconds).
+        #[arg(long)]
+        deep: Option<String>,
+        /// Idle clock scaling (`off`, `pll`, or `idle`).
+        #[arg(long)]
+        slow: Option<String>,
+        /// Lighting idle dim timeout (`off` or `10..3600` seconds).
+        #[arg(long)]
+        dim_after: Option<String>,
+        /// Lighting idle shutoff timeout (`off` or `10..3600` seconds).
+        #[arg(long)]
+        off_after: Option<String>,
+        /// Dimmed brightness percentage (`5..90`).
+        #[arg(long)]
+        dim_percent: Option<u8>,
+    },
+    /// Export, import, fill, or activate custom per-key static RGB backlight colours.
+    Backlight {
+        #[command(subcommand)]
+        action: BacklightCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum BacklightCommand {
+    /// Read the keyboard's 84-key static RGB colours and save them as JSON.
+    Export { file: PathBuf },
+    /// Load an 84-key RGB JSON file onto the keyboard and activate custom mode.
+    Import { file: PathBuf },
+    /// Fill all 84 keys with a single `#RRGGBB` or `RRGGBB` colour.
+    Fill { color: String },
+    /// Switch the key backlight into custom static mode.
+    Mode,
+}
+
+#[derive(Subcommand)]
+enum WirelessCommand {
+    /// Show battery and wireless output status (default).
+    Status,
+    /// Switch active output (`usb`, `2.4g`, `bt1`, `bt2`, `bt3`).
+    Output { target: String },
+    /// Start pairing (`2.4g`, `bt1`, `bt2`, `bt3`; Bluetooth clears the slot's existing bond).
+    Pair { target: String },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -439,6 +557,11 @@ fn main() -> ExitCode {
             };
             import_media_cmd(&library, &file, name.as_deref(), opts)
         }
+        Command::Info => info_cmd(),
+        Command::Config { action } => config_cmd(action.unwrap_or(ConfigCommand::Show)),
+        Command::Wireless { action } => wireless_cmd(action.unwrap_or(WirelessCommand::Status)),
+        Command::Crash { clear } => crash_cmd(clear),
+        Command::Keymap { reset, yes } => keymap_cmd(reset, yes),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -454,6 +577,293 @@ fn main() -> ExitCode {
 
 fn status() -> CliResult {
     println!("{}", device::detect()?);
+    Ok(())
+}
+
+fn info_cmd() -> CliResult {
+    let info = config::read_firmware_info()?;
+    println!("Version: {}", info.version);
+    if let (Some(free), Some(total)) = (info.stack_free, info.stack_total) {
+        println!("Stack free: {free} / {total} B");
+    }
+    if let Some(usb) = info.usb_state {
+        println!("USB: {usb}");
+    }
+    if let Some(out) = info.output {
+        match info.radio_summary {
+            Some(r) => println!("Output: {out} (radio: {r})"),
+            None => println!("Output: {out}"),
+        }
+    }
+    match info.diag {
+        Some(d) => println!(
+            "Diagnostics: crash={} logs={} console={}",
+            if d.crash { "enabled" } else { "stripped" },
+            if d.logs { "enabled" } else { "stripped" },
+            if d.console { "enabled" } else { "stripped" },
+        ),
+        None => println!("Diagnostics: not reported by this firmware"),
+    }
+    Ok(())
+}
+
+fn parse_off_or_secs(s: &str) -> CliResult<Option<u16>> {
+    if s.eq_ignore_ascii_case("off") || s == "0" {
+        return Ok(None);
+    }
+    let secs: u16 = s.parse().map_err(|_| format!("expected 'off' or seconds (10..3600), got '{s}'"))?;
+    Ok(Some(secs))
+}
+
+fn parse_hex_rgb(s: &str) -> CliResult<[u8; 3]> {
+    let clean = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    if clean.len() != 6 || !clean.is_ascii() {
+        return Err(format!("expected RRGGBB hex colour, got '{s}'").into());
+    }
+    let r = u8::from_str_radix(&clean[0..2], 16)?;
+    let g = u8::from_str_radix(&clean[2..4], 16)?;
+    let b = u8::from_str_radix(&clean[4..6], 16)?;
+    Ok([r, g, b])
+}
+
+#[allow(clippy::too_many_lines)]
+fn config_cmd(action: ConfigCommand) -> CliResult {
+    match action {
+        ConfigCommand::Show => {
+            let cfg = config::read_config()?;
+            if let Some(d) = cfg.display {
+                println!(
+                    "Display: {} slot {}/{} level {} speed {} colour {:?} labels={}",
+                    if d.on { "on" } else { "off" },
+                    d.slot,
+                    d.slot_count,
+                    d.level,
+                    d.speed,
+                    d.colour,
+                    if d.key_labels { "on" } else { "off" },
+                );
+            } else if let Some(labels) = cfg.display_key_labels {
+                println!("Display key labels: {}", if labels { "on" } else { "off" });
+            }
+            if let Some(l) = cfg.logo {
+                println!(
+                    "Esc Logo: {} mode={} level {} speed {} colour {:?}",
+                    if l.on { "on" } else { "off" },
+                    l.mode.label(),
+                    l.level,
+                    l.speed,
+                    l.colour,
+                );
+            }
+            if let Some(ds) = cfg.deep_sleep {
+                match ds {
+                    DeepSleep::Off => println!("Deep sleep: off"),
+                    DeepSleep::AfterSeconds(s) => println!("Deep sleep: {s}s"),
+                }
+            }
+            if let Some(slow) = cfg.slow_sleep {
+                println!("Idle clock scaling: {}", slow.label());
+            }
+            if let Some(idle) = cfg.lighting_idle {
+                println!(
+                    "Lighting idle: dim={}s off={}s dim_percent={}%",
+                    idle.dim_after_secs, idle.off_after_secs, idle.dim_percent
+                );
+            }
+        }
+        ConfigCommand::Display { on, off, slot, level, speed, colour, rainbow, labels } => {
+            if on {
+                let d = config::set_display_on(true)?;
+                println!("Display: on (slot {}, level {}, speed {})", d.slot, d.level, d.speed);
+            }
+            if off {
+                let _ = config::set_display_on(false)?;
+                println!("Display: off");
+            }
+            if let Some(s) = slot {
+                let d = config::set_display_slot(s)?;
+                println!("Display slot: {}", d.slot);
+            }
+            if let Some(l) = level {
+                let d = config::set_display_level(l)?;
+                println!("Display level: {}", d.level);
+            }
+            if let Some(sp) = speed {
+                let d = config::set_display_speed(sp)?;
+                println!("Display speed: {}", d.speed);
+            }
+            if rainbow {
+                let _ = config::set_display_colour(ZoneColour::Rainbow)?;
+                println!("Display colour: rainbow");
+            } else if let Some(c) = colour {
+                let _ = config::set_display_colour(ZoneColour::Fixed(c))?;
+                println!("Display colour: {c}");
+            }
+            if let Some(l) = labels {
+                let enabled = l == "on";
+                let actual = config::set_display_key_labels(enabled)?;
+                println!("Display key labels: {}", if actual { "on" } else { "off" });
+            }
+        }
+        ConfigCommand::Logo { on, off, mode, level, speed, colour, rainbow } => {
+            if on {
+                let _ = config::set_logo_on(true)?;
+                println!("Esc logo: on");
+            }
+            if off {
+                let _ = config::set_logo_on(false)?;
+                println!("Esc logo: off");
+            }
+            if let Some(m) = mode {
+                let parsed = LogoMode::from_u8(m).ok_or_else(|| format!("logo mode {m} is outside 0..=5"))?;
+                let l = config::set_logo_mode(parsed)?;
+                println!("Esc logo mode: {}", l.mode.label());
+            }
+            if let Some(lv) = level {
+                let l = config::set_logo_level(lv)?;
+                println!("Esc logo level: {}", l.level);
+            }
+            if let Some(sp) = speed {
+                let l = config::set_logo_speed(sp)?;
+                println!("Esc logo speed: {}", l.speed);
+            }
+            if rainbow {
+                let _ = config::set_logo_colour(ZoneColour::Rainbow)?;
+                println!("Esc logo colour: rainbow");
+            } else if let Some(c) = colour {
+                let _ = config::set_logo_colour(ZoneColour::Fixed(c))?;
+                println!("Esc logo colour: {c}");
+            }
+        }
+        ConfigCommand::Power { deep, slow, dim_after, off_after, dim_percent } => {
+            if let Some(d) = deep {
+                let setting = match parse_off_or_secs(&d)? {
+                    None => DeepSleep::Off,
+                    Some(s) => DeepSleep::AfterSeconds(s),
+                };
+                let actual = config::set_deep_sleep(setting)?;
+                println!("Deep sleep: {actual:?}");
+            }
+            if let Some(sl) = slow {
+                let mode = SlowSleepMode::parse_token(&sl)
+                    .ok_or_else(|| format!("invalid slow mode '{sl}' (expected off, pll, or idle)"))?;
+                let actual = config::set_slow_sleep(mode)?;
+                println!("Idle clock scaling: {}", actual.label());
+            }
+            if let Some(dim) = dim_after {
+                let cfg = config::set_lighting_idle_dim(parse_off_or_secs(&dim)?)?;
+                println!(
+                    "Lighting idle: dim={}s off={}s pct={}%",
+                    cfg.dim_after_secs, cfg.off_after_secs, cfg.dim_percent
+                );
+            }
+            if let Some(off) = off_after {
+                let cfg = config::set_lighting_idle_off(parse_off_or_secs(&off)?)?;
+                println!(
+                    "Lighting idle: dim={}s off={}s pct={}%",
+                    cfg.dim_after_secs, cfg.off_after_secs, cfg.dim_percent
+                );
+            }
+            if let Some(pct) = dim_percent {
+                let cfg = config::set_lighting_idle_percent(pct)?;
+                println!(
+                    "Lighting idle: dim={}s off={}s pct={}%",
+                    cfg.dim_after_secs, cfg.off_after_secs, cfg.dim_percent
+                );
+            }
+        }
+        ConfigCommand::Backlight { action } => match action {
+            BacklightCommand::Export { file } => {
+                let colors = config::read_per_key_colors()?;
+                std::fs::write(&file, colors.to_json_string()?)?;
+                println!("Exported 84 per-key colours to {}", file.display());
+            }
+            BacklightCommand::Import { file } => {
+                let text = std::fs::read_to_string(&file)?;
+                let colors = PerKeyColors::from_json_str(&text)?;
+                config::write_per_key_colors(&colors, true)?;
+                println!("Imported 84 per-key colours from {} and activated custom mode", file.display());
+            }
+            BacklightCommand::Fill { color } => {
+                let rgb = parse_hex_rgb(&color)?;
+                config::fill_per_key_colors(rgb)?;
+                println!("Filled all 84 keys with #{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+            }
+            BacklightCommand::Mode => {
+                config::activate_custom_backlight_mode()?;
+                println!("Switched key backlight to custom static mode");
+            }
+        },
+    }
+    Ok(())
+}
+
+fn wireless_cmd(action: WirelessCommand) -> CliResult {
+    match action {
+        WirelessCommand::Status => {
+            let bat = config::read_battery()?;
+            let state = match bat.state {
+                BatteryChargeState::Charging => "charging",
+                BatteryChargeState::Full => "full",
+                BatteryChargeState::Discharging => "discharging",
+            };
+            println!("Battery: {}% ({} mV, {state})", bat.percent, bat.millivolts);
+            let wl = config::read_wireless_status()?;
+            println!("Output: {:?}", wl.output);
+            if let Some(st) = wl.ble_state {
+                println!("BLE: {st:?} (slot {})", wl.ble_slot.unwrap_or(1));
+            }
+        }
+        WirelessCommand::Output { target } => {
+            let out = match target.to_ascii_lowercase().as_str() {
+                "usb" => WirelessOutput::Usb,
+                "2.4g" | "radio" | "dongle" => WirelessOutput::Radio24G,
+                "bt1" | "ble1" => WirelessOutput::Ble(1),
+                "bt2" | "ble2" => WirelessOutput::Ble(2),
+                "bt3" | "ble3" => WirelessOutput::Ble(3),
+                _ => return Err(format!("unknown output '{target}' (expected usb, 2.4g, bt1, bt2, bt3)").into()),
+            };
+            let wl = config::set_wireless_output(out)?;
+            println!("Active output: {:?}", wl.output);
+        }
+        WirelessCommand::Pair { target } => match target.to_ascii_lowercase().as_str() {
+            "2.4g" | "radio" | "dongle" => println!("{}", config::pair_radio()?),
+            "bt1" | "ble1" => println!("{}", config::pair_ble(1)?),
+            "bt2" | "ble2" => println!("{}", config::pair_ble(2)?),
+            "bt3" | "ble3" => println!("{}", config::pair_ble(3)?),
+            _ => return Err(format!("unknown pairing target '{target}' (expected 2.4g, bt1, bt2, bt3)").into()),
+        },
+    }
+    Ok(())
+}
+
+fn crash_cmd(clear: bool) -> CliResult {
+    let status = if clear { config::clear_crash_log()? } else { config::read_crash_log()? };
+    match status {
+        CrashLogStatus::Unavailable => println!("Crash log not available (firmware built without diag-crash)"),
+        CrashLogStatus::Available { raw, .. } => println!("{raw}"),
+    }
+    Ok(())
+}
+
+fn keymap_cmd(reset: bool, yes: bool) -> CliResult {
+    if !reset {
+        let km = config::read_keymap_status()?;
+        println!("{}", km.raw);
+        return Ok(());
+    }
+    if !yes {
+        eprint!("Erase all stored Vial layers, macros, combos, and settings and reboot? [y/N] ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            println!("Cancelled.");
+            return Ok(());
+        }
+    }
+    config::reset_keymap()?;
+    println!("Keymap & Vial storage erased; keyboard is rebooting.");
     Ok(())
 }
 

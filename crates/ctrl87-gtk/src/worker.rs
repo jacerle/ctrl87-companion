@@ -6,7 +6,10 @@ use std::sync::mpsc::{self, Sender, SyncSender};
 use ctrl87_core::api::{CancelToken, KeyboardProfile, Phase, Progress};
 use ctrl87_core::asset_library::{self, AssetLibrary, BackupAndExtractReport, ExtractResult, StockBackupInfo};
 use ctrl87_core::assets::extractor::ExtractorRegistry;
-use ctrl87_core::config::{self, DeepSleep, KeyboardConfig};
+use ctrl87_core::config::{
+    self, BatteryStatus, CrashLogStatus, DeepSleep, DisplayConfig, FirmwareInfo, KeyboardConfig, LightingIdleConfig,
+    LogoConfig, LogoMode, PerKeyColors, SlowSleepMode, WirelessOutput, WirelessStatus, ZoneColour,
+};
 use ctrl87_core::device::{self, DeviceState};
 use ctrl87_core::flashmap::FLASH_SIZE;
 use ctrl87_core::profile::Ctrl87;
@@ -60,10 +63,34 @@ pub enum UiEvent {
     Detected(Result<DeviceState>),
     /// Live keyboard configuration read completed.
     ConfigLoaded(Result<KeyboardConfig>),
+    /// Firmware & Diagnostics info query completed.
+    FirmwareInfoLoaded(Result<FirmwareInfo>),
     /// Display key labels update completed.
     DisplayLabelsSaved(Result<bool>),
+    /// Full 16 × 12 display setting update completed.
+    DisplaySaved(Result<DisplayConfig>),
+    /// Esc logo LED setting update completed.
+    LogoSaved(Result<LogoConfig>),
     /// Automatic deep sleep update completed.
     DeepSleepSaved(Result<DeepSleep>),
+    /// Idle clock scaling update completed.
+    SlowSleepSaved(Result<SlowSleepMode>),
+    /// Lighting idle dim/off update completed.
+    LightingIdleSaved(Result<LightingIdleConfig>),
+    /// Battery telemetry refresh completed.
+    BatteryLoaded(Result<BatteryStatus>),
+    /// Wireless output switch completed.
+    WirelessSaved(Result<WirelessStatus>),
+    /// Wireless pairing command completed.
+    WirelessPairDone(Result<String>),
+    /// Crash log read or clear completed.
+    CrashLogUpdated(Result<CrashLogStatus>),
+    /// Keymap & Vial reset completed (keyboard rebooting).
+    KeymapResetDone(Result<()>),
+    /// Per-key static RGB colour map read completed.
+    PerKeyLoaded(Result<PerKeyColors>),
+    /// Per-key static RGB colour map write completed.
+    PerKeySaved(Result<()>),
     /// Status message / phase update while busy.
     Status(String),
     /// Progress update (`phase_label`, `fraction 0.0..=1.0`).
@@ -159,10 +186,192 @@ pub fn spawn_set_display_labels(tx: Sender<UiEvent>, enabled: bool) {
     });
 }
 
+/// Reads firmware build and compile-time diagnostics (`info`) on a background thread.
+pub fn spawn_read_firmware_info(tx: Sender<UiEvent>) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::FirmwareInfoLoaded(config::read_firmware_info()));
+    });
+}
+
+/// Updates 16 × 12 display power (`display on|off`).
+pub fn spawn_set_display_on(tx: Sender<UiEvent>, on: bool) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::DisplaySaved(config::set_display_on(on)));
+    });
+}
+
+/// Updates 16 × 12 display animation slot (`display slot N`).
+pub fn spawn_set_display_slot(tx: Sender<UiEvent>, slot: u8) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::DisplaySaved(config::set_display_slot(slot)));
+    });
+}
+
+/// Updates 16 × 12 display brightness (`display level 0..=4`).
+pub fn spawn_set_display_level(tx: Sender<UiEvent>, level: u8) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::DisplaySaved(config::set_display_level(level)));
+    });
+}
+
+/// Updates 16 × 12 display animation speed (`display speed 0..=4`).
+pub fn spawn_set_display_speed(tx: Sender<UiEvent>, speed: u8) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::DisplaySaved(config::set_display_speed(speed)));
+    });
+}
+
+/// Updates 16 × 12 display colour (`display colour rainbow|0..=7`).
+pub fn spawn_set_display_colour(tx: Sender<UiEvent>, colour: ZoneColour) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::DisplaySaved(config::set_display_colour(colour)));
+    });
+}
+
+/// Updates Esc logo power (`logo on|off`).
+pub fn spawn_set_logo_on(tx: Sender<UiEvent>, on: bool) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::LogoSaved(config::set_logo_on(on)));
+    });
+}
+
+/// Updates Esc logo effect mode (`logo mode 0..=5`).
+pub fn spawn_set_logo_mode(tx: Sender<UiEvent>, mode: LogoMode) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::LogoSaved(config::set_logo_mode(mode)));
+    });
+}
+
+/// Updates Esc logo brightness (`logo level 0..=5`).
+pub fn spawn_set_logo_level(tx: Sender<UiEvent>, level: u8) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::LogoSaved(config::set_logo_level(level)));
+    });
+}
+
+/// Updates Esc logo animation speed (`logo speed 0..=4`).
+pub fn spawn_set_logo_speed(tx: Sender<UiEvent>, speed: u8) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::LogoSaved(config::set_logo_speed(speed)));
+    });
+}
+
+/// Updates Esc logo colour (`logo colour rainbow|0..=7`).
+pub fn spawn_set_logo_colour(tx: Sender<UiEvent>, colour: ZoneColour) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::LogoSaved(config::set_logo_colour(colour)));
+    });
+}
+
 /// Updates automatic deep sleep configuration on the keyboard over the CDC-ACM console.
 pub fn spawn_set_deep_sleep(tx: Sender<UiEvent>, setting: DeepSleep) {
     std::thread::spawn(move || {
         let _ = tx.send(UiEvent::DeepSleepSaved(config::set_deep_sleep(setting)));
+    });
+}
+
+/// Updates idle clock scaling mode (`power slow off|pll|idle`).
+pub fn spawn_set_slow_sleep(tx: Sender<UiEvent>, mode: SlowSleepMode) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::SlowSleepSaved(config::set_slow_sleep(mode)));
+    });
+}
+
+/// Updates lighting & display idle dim timeout.
+pub fn spawn_set_lighting_idle_dim(tx: Sender<UiEvent>, secs: Option<u16>) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::LightingIdleSaved(config::set_lighting_idle_dim(secs)));
+    });
+}
+
+/// Updates lighting & display idle shutoff timeout.
+pub fn spawn_set_lighting_idle_off(tx: Sender<UiEvent>, secs: Option<u16>) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::LightingIdleSaved(config::set_lighting_idle_off(secs)));
+    });
+}
+
+/// Updates lighting & display dimmed brightness percentage.
+pub fn spawn_set_lighting_idle_percent(tx: Sender<UiEvent>, pct: u8) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::LightingIdleSaved(config::set_lighting_idle_percent(pct)));
+    });
+}
+
+/// Refreshes battery status (`battery`).
+pub fn spawn_read_battery(tx: Sender<UiEvent>) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::BatteryLoaded(config::read_battery()));
+    });
+}
+
+/// Switches active wireless output (`USB`, `2.4 GHz`, or `BT1`–`BT3`).
+pub fn spawn_set_wireless_output(tx: Sender<UiEvent>, output: WirelessOutput) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::WirelessSaved(config::set_wireless_output(output)));
+    });
+}
+
+/// Starts 2.4 GHz dongle pairing (`radio pair`).
+pub fn spawn_pair_radio(tx: Sender<UiEvent>) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::WirelessPairDone(config::pair_radio()));
+    });
+}
+
+/// Clears bond and starts Bluetooth pairing on `slot` (`1..=3`).
+pub fn spawn_pair_ble(tx: Sender<UiEvent>, slot: u8) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::WirelessPairDone(config::pair_ble(slot)));
+    });
+}
+
+/// Clears the keyboard crash log alert (`crash clear`).
+pub fn spawn_clear_crash_log(tx: Sender<UiEvent>) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::CrashLogUpdated(config::clear_crash_log()));
+    });
+}
+
+/// Erases RMK keymap & Vial settings (`keymap reset`) and re-detects after reboot.
+pub fn spawn_reset_keymap(tx: Sender<UiEvent>) {
+    std::thread::spawn(move || {
+        let res = config::reset_keymap();
+        let ok = res.is_ok();
+        let _ = tx.send(UiEvent::KeymapResetDone(res));
+        if ok {
+            // Give the keyboard time to reboot and re-enumerate USB CDC-ACM.
+            std::thread::sleep(std::time::Duration::from_millis(1800));
+            let _ = tx.send(UiEvent::Detected(device::detect()));
+        }
+    });
+}
+
+/// Reads the 84-key static RGB colour map from the keyboard (`backlight custom get`).
+pub fn spawn_read_per_key_colors(tx: Sender<UiEvent>) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::PerKeyLoaded(config::read_per_key_colors()));
+    });
+}
+
+/// Writes all 84 static RGB key colours to the keyboard and activates custom mode.
+pub fn spawn_write_per_key_colors(tx: Sender<UiEvent>, colors: PerKeyColors) {
+    std::thread::spawn(move || {
+        let _ = tx.send(UiEvent::PerKeySaved(config::write_per_key_colors(&colors, true)));
+    });
+}
+
+/// Sends a best-effort live preview update for a single key to the keyboard.
+pub fn spawn_preview_per_key(idx: u8, rgb: [u8; 3]) {
+    std::thread::spawn(move || {
+        let _ = config::write_per_key_range(idx, &[rgb]);
+    });
+}
+
+/// Sends a best-effort live preview fill for all 84 keys to the keyboard.
+pub fn spawn_preview_fill(rgb: [u8; 3]) {
+    std::thread::spawn(move || {
+        let _ = config::fill_per_key_colors(rgb);
     });
 }
 
@@ -396,7 +605,7 @@ fn run_write(
     };
     let vendor_warning = matches!(&resolved, WriteTarget::VendorBankB(_));
     let backup_info = backup_path.zip(backup_sha.as_deref());
-    let summary = logic::format_plan(backup_info, &plan, boot_differs, asset_pack_bytes, vendor_warning);
+    let summary = logic::format_plan(backup_info, boot_differs, asset_pack_bytes, vendor_warning);
 
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     let _ = tx.send(UiEvent::ConfirmWrite { summary, reply: reply_tx });

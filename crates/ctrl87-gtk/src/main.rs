@@ -2,7 +2,9 @@
 
 mod assets_view;
 mod config_view;
+mod firmware_info_dialog;
 mod logic;
+mod per_key_dialog;
 mod setup_dialog;
 mod window;
 mod worker;
@@ -22,6 +24,12 @@ pub const APP_ID: &str = "io.github.jacerle.Ctrl87Flasher";
 const APP_CSS: &str = "\
 row.status-disconnected {
     background-color: alpha(@error_bg_color, 0.14);
+}
+label.diag-pill {
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background-color: alpha(currentColor, 0.10);
 }
 ";
 

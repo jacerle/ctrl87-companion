@@ -244,6 +244,50 @@ pub(crate) fn console_query<T>(
     Ok(None)
 }
 
+/// Sends a console command and collects its response text until `is_complete` returns `true`, the stream goes idle
+/// for 200 ms after receiving output, or [`CONSOLE_REPLY`] elapses.
+///
+/// If the keyboard disconnects mid-reply (e.g. during `keymap reset` reboot), any text already received is returned
+/// when `allow_disconnect` is `true`.
+pub(crate) fn console_query_text(
+    port: &mut dyn serialport::SerialPort,
+    cmd: &str,
+    is_complete: impl Fn(&str) -> bool,
+    allow_disconnect: bool,
+) -> Result<String> {
+    const IDLE_DONE: Duration = Duration::from_millis(200);
+    let _ = port.clear(serialport::ClearBuffer::Input);
+    port.write_all(cmd.as_bytes()).map_err(|e| Error::Usb(format!("console: {e}")))?;
+    let _ = port.flush();
+    let deadline = Instant::now() + CONSOLE_REPLY;
+    let mut last_rx: Option<Instant> = None;
+    let mut text = Vec::new();
+    let mut buf = [0u8; 512];
+    while Instant::now() < deadline {
+        match port.read(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => {
+                text.extend_from_slice(&buf[..n]);
+                last_rx = Some(Instant::now());
+                let s = String::from_utf8_lossy(&text);
+                if is_complete(&s) {
+                    return Ok(s.into_owned());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                if let Some(t) = last_rx
+                    && t.elapsed() >= IDLE_DONE
+                {
+                    break;
+                }
+            }
+            Err(_) if allow_disconnect && !text.is_empty() => break,
+            Err(e) => return Err(Error::Usb(format!("console: {e}"))),
+        }
+    }
+    Ok(String::from_utf8_lossy(&text).into_owned())
+}
+
 /// Asks the console's `info` for the version (its version line is `<version>; sysclk …` or `<version>; stack …`).
 fn console_version() -> Result<Option<String>> {
     let mut port = open_console()?;

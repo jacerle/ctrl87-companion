@@ -18,7 +18,9 @@ use libadwaita::prelude::*;
 
 use crate::assets_view::{AssetManager, AssetManagerCallbacks};
 use crate::config_view::ConfigView;
+use crate::firmware_info_dialog::FirmwareInfoDialog;
 use crate::logic::{DeviceStatusDisplay, DeviceStatusTone};
+use crate::per_key_dialog::PerKeyDialog;
 use crate::setup_dialog::SetupWizard;
 use crate::worker::{self, UiEvent, WriteOutcome, WriteTarget};
 
@@ -45,6 +47,10 @@ struct UiState {
     release_model: gtk4::StringList,
     release_combo: adw::ComboRow,
     flash_release_btn: gtk4::Button,
+    // Device state & auxiliary dialogs
+    last_device_state: RefCell<Option<DeviceState>>,
+    active_fw_info: RefCell<Option<Rc<FirmwareInfoDialog>>>,
+    active_per_key: RefCell<Option<Rc<PerKeyDialog>>>,
     // Configuration tab
     config_view: Rc<ConfigView>,
     // Asset Manager tab & Guided Setup wizard
@@ -129,11 +135,17 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     let stack = adw::ViewStack::new();
     let switcher = adw::ViewSwitcher::builder().stack(&stack).policy(adw::ViewSwitcherPolicy::Wide).build();
 
-    let about_btn =
-        gtk4::Button::builder().icon_name("help-about-symbolic").tooltip_text("About Ctrl87 Flasher").build();
+    let info_menu = gio::Menu::new();
+    info_menu.append(Some("Firmware & Diagnostics…"), Some("win.firmware-info"));
+    info_menu.append(Some("About Ctrl87 Flasher"), Some("win.about"));
+    let info_btn = gtk4::MenuButton::builder()
+        .icon_name("help-about-symbolic")
+        .tooltip_text("Information")
+        .menu_model(&info_menu)
+        .build();
 
     let header = adw::HeaderBar::builder().title_widget(&switcher).build();
-    header.pack_end(&about_btn);
+    header.pack_end(&info_btn);
 
     // --- Keyboard page ---
     let udev_banner = adw::Banner::builder()
@@ -259,8 +271,12 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     flash_page.add(&other_writes_group);
     stack.add_titled_with_icon(&flash_page, Some("flash"), "Flash", "system-software-install-symbolic");
 
+    let toast_overlay = adw::ToastOverlay::new();
+
     // --- Configuration page ---
-    let config_view = ConfigView::new(tx.clone());
+    let toast_overlay_cfg = toast_overlay.clone();
+    let config_view =
+        ConfigView::new(&window, tx.clone(), Rc::new(move |msg| toast_overlay_cfg.add_toast(adw::Toast::new(msg))));
     stack.add_titled_with_icon(
         &config_view.root,
         Some("configuration"),
@@ -293,7 +309,6 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     toolbar.set_content(Some(&stack));
     toolbar.add_bottom_bar(&progress_revealer);
 
-    let toast_overlay = adw::ToastOverlay::new();
     toast_overlay.set_child(Some(&toolbar));
     window.set_content(Some(&toast_overlay));
 
@@ -316,6 +331,9 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         release_model,
         release_combo,
         flash_release_btn: flash_release_btn.clone(),
+        last_device_state: RefCell::new(None),
+        active_fw_info: RefCell::new(None),
+        active_per_key: RefCell::new(None),
         config_view,
         asset_manager: RefCell::new(None),
         active_wizard: RefCell::new(None),
@@ -326,6 +344,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     let st_err = Rc::clone(&state);
     let st_toast = Rc::clone(&state);
     let st_flash = Rc::clone(&state);
+    let st_slots = Rc::clone(&state);
     let asset_mgr = AssetManager::new(
         window.clone(),
         AssetManagerCallbacks {
@@ -333,6 +352,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
             show_error: Rc::new(move |e| st_err.show_error(e)),
             toast: Rc::new(move |m| st_toast.toast(m)),
             flash_bank_b: Rc::new(move |pack| pick_backup_and_write(&st_flash, WriteTarget::AssetPartition(pack))),
+            on_slots_changed: Rc::new(move |names| st_slots.config_view.set_library_slot_names(names)),
         },
     );
     stack.add_titled_with_icon(&asset_mgr.root, Some("assets"), "Asset Manager", "image-x-generic-symbolic");
@@ -342,7 +362,6 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     connect_signals(
         &state,
         &refresh_btn,
-        &about_btn,
         &udev_banner,
         &guided_setup_btn,
         &leave_loader_btn,
@@ -380,7 +399,6 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
 fn connect_signals(
     state: &Rc<UiState>,
     refresh_btn: &gtk4::Button,
-    about_btn: &gtk4::Button,
     udev_banner: &adw::Banner,
     guided_setup_btn: &gtk4::Button,
     leave_loader_btn: &gtk4::Button,
@@ -406,8 +424,26 @@ fn connect_signals(
         worker::spawn_detect(st.tx.clone());
     });
 
+    // Window actions for the top-right Information menu (Issue #9)
+    let fw_info_action = gio::SimpleAction::new("firmware-info", None);
     let st = Rc::clone(state);
-    about_btn.connect_clicked(move |_| {
+    fw_info_action.connect_activate(move |_, _| {
+        if st.active_fw_info.borrow().is_some() {
+            return;
+        }
+        let dev = st.last_device_state.borrow().clone();
+        let dlg = FirmwareInfoDialog::present(&st.window, st.tx.clone(), dev.as_ref());
+        let st_close = Rc::clone(&st);
+        dlg.connect_closed(move || {
+            *st_close.active_fw_info.borrow_mut() = None;
+        });
+        *st.active_fw_info.borrow_mut() = Some(dlg);
+    });
+    state.window.add_action(&fw_info_action);
+
+    let about_action = gio::SimpleAction::new("about", None);
+    let st = Rc::clone(state);
+    about_action.connect_activate(move |_, _| {
         let about = adw::AboutDialog::builder()
             .application_name("Ctrl87 Flasher")
             .application_icon(crate::APP_ID)
@@ -417,6 +453,22 @@ fn connect_signals(
             .license_type(gtk4::License::MitX11)
             .build();
         about.present(Some(&st.window));
+    });
+    state.window.add_action(&about_action);
+
+    // Per-Key Static Colours editor (Issue #5)
+    let st = Rc::clone(state);
+    state.config_view.connect_open_per_key(move || {
+        if st.busy.get() || st.active_per_key.borrow().is_some() {
+            return;
+        }
+        let st_toast = Rc::clone(&st);
+        let dlg = PerKeyDialog::present(&st.window, st.tx.clone(), Rc::new(move |msg| st_toast.toast(msg)));
+        let st_close = Rc::clone(&st);
+        dlg.connect_closed(move || {
+            *st_close.active_per_key.borrow_mut() = None;
+        });
+        *st.active_per_key.borrow_mut() = Some(dlg);
     });
 
     let st = Rc::clone(state);
@@ -622,9 +674,17 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
     match ev {
         UiEvent::Detected(res) => {
             match &res {
-                Ok(_) => state.udev_banner.set_revealed(false),
-                Err(Error::UsbPermission(_)) => state.udev_banner.set_revealed(true),
-                Err(_) => {}
+                Ok(dev) => {
+                    state.udev_banner.set_revealed(false);
+                    *state.last_device_state.borrow_mut() = Some(dev.clone());
+                }
+                Err(Error::UsbPermission(_)) => {
+                    state.udev_banner.set_revealed(true);
+                    *state.last_device_state.borrow_mut() = None;
+                }
+                Err(_) => {
+                    *state.last_device_state.borrow_mut() = None;
+                }
             }
             state.set_device_status(&DeviceStatusDisplay::from_detection(&res));
             state.config_view.on_detection(&res);
@@ -638,6 +698,14 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
             }
             state.config_view.on_config_loaded(res);
         }
+        UiEvent::FirmwareInfoLoaded(res) => {
+            if let Err(Error::UsbPermission(_)) = &res {
+                state.udev_banner.set_revealed(true);
+            }
+            if let Some(dlg) = state.active_fw_info.borrow().as_ref() {
+                dlg.on_info_loaded(&res);
+            }
+        }
         UiEvent::DisplayLabelsSaved(res) => {
             if let Err(Error::UsbPermission(_)) = &res {
                 state.udev_banner.set_revealed(true);
@@ -647,7 +715,25 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
                     let label = if enabled { "enabled" } else { "disabled" };
                     state.toast(&format!("Display key labels {label}"));
                 }
-                Err(e) => state.show_error(&e),
+                Err(e) => state.toast(&format!("Failed to update display key labels: {e}")),
+            }
+        }
+        UiEvent::DisplaySaved(res) => {
+            if let Err(Error::UsbPermission(_)) = &res {
+                state.udev_banner.set_revealed(true);
+            }
+            match state.config_view.on_display_saved(res) {
+                Ok(_) => state.toast("Updated display setting"),
+                Err(e) => state.toast(&format!("Failed to update display setting: {e}")),
+            }
+        }
+        UiEvent::LogoSaved(res) => {
+            if let Err(Error::UsbPermission(_)) = &res {
+                state.udev_banner.set_revealed(true);
+            }
+            match state.config_view.on_logo_saved(res) {
+                Ok(_) => state.toast("Updated Esc logo LED setting"),
+                Err(e) => state.toast(&format!("Failed to update Esc logo LEDs: {e}")),
             }
         }
         UiEvent::DeepSleepSaved(res) => {
@@ -657,7 +743,79 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
             match state.config_view.on_deep_sleep_saved(res) {
                 Ok(DeepSleep::Off) => state.toast("Automatic deep sleep disabled"),
                 Ok(DeepSleep::AfterSeconds(secs)) => state.toast(&format!("Automatic deep sleep set to {secs} s")),
-                Err(e) => state.show_error(&e),
+                Err(e) => state.toast(&format!("Failed to update deep sleep: {e}")),
+            }
+        }
+        UiEvent::SlowSleepSaved(res) => {
+            if let Err(Error::UsbPermission(_)) = &res {
+                state.udev_banner.set_revealed(true);
+            }
+            match state.config_view.on_slow_sleep_saved(res) {
+                Ok(mode) => state.toast(&format!("Idle clock scaling set to {}", mode.label())),
+                Err(e) => state.toast(&format!("Failed to update idle clock scaling: {e}")),
+            }
+        }
+        UiEvent::LightingIdleSaved(res) => {
+            if let Err(Error::UsbPermission(_)) = &res {
+                state.udev_banner.set_revealed(true);
+            }
+            match state.config_view.on_lighting_idle_saved(res) {
+                Ok(_) => state.toast("Updated lighting idle settings"),
+                Err(e) => state.toast(&format!("Failed to update lighting idle settings: {e}")),
+            }
+        }
+        UiEvent::BatteryLoaded(res) => {
+            if let Err(Error::UsbPermission(_)) = &res {
+                state.udev_banner.set_revealed(true);
+            }
+            if let Err(e) = state.config_view.on_battery_loaded(res) {
+                state.toast(&format!("Failed to refresh battery: {e}"));
+            }
+        }
+        UiEvent::WirelessSaved(res) => {
+            if let Err(Error::UsbPermission(_)) = &res {
+                state.udev_banner.set_revealed(true);
+            }
+            match state.config_view.on_wireless_saved(res) {
+                Ok(_) => state.toast("Switched active wireless output"),
+                Err(e) => state.toast(&format!("Failed to switch output: {e}")),
+            }
+        }
+        UiEvent::WirelessPairDone(res) => {
+            if let Err(Error::UsbPermission(_)) = &res {
+                state.udev_banner.set_revealed(true);
+            }
+            match state.config_view.on_wireless_pair_done(res) {
+                Ok(msg) => state.toast(&msg),
+                Err(e) => state.toast(&format!("Pairing failed: {e}")),
+            }
+        }
+        UiEvent::CrashLogUpdated(res) => {
+            if let Err(Error::UsbPermission(_)) = &res {
+                state.udev_banner.set_revealed(true);
+            }
+            match state.config_view.on_crash_log_updated(res) {
+                Ok(_) => state.toast("Cleared keyboard crash log"),
+                Err(e) => state.toast(&format!("Failed to clear crash log: {e}")),
+            }
+        }
+        UiEvent::KeymapResetDone(res) => {
+            if let Err(Error::UsbPermission(_)) = &res {
+                state.udev_banner.set_revealed(true);
+            }
+            match state.config_view.on_keymap_reset_done(res) {
+                Ok(()) => state.toast("Keymap & Vial settings reset — keyboard is rebooting"),
+                Err(e) => state.toast(&format!("Keymap reset failed: {e}")),
+            }
+        }
+        UiEvent::PerKeyLoaded(res) => {
+            if let Some(dlg) = state.active_per_key.borrow().as_ref() {
+                dlg.on_loaded(res);
+            }
+        }
+        UiEvent::PerKeySaved(res) => {
+            if let Some(dlg) = state.active_per_key.borrow().as_ref() {
+                dlg.on_saved(res);
             }
         }
         UiEvent::Status(msg) => {

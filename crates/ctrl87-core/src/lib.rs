@@ -30,6 +30,7 @@ pub mod config;
 pub mod device;
 pub mod error;
 pub mod flashmap;
+pub mod key_layout;
 pub mod mock;
 pub mod ops;
 pub mod profile;

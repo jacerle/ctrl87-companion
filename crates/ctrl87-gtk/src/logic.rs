@@ -2,7 +2,6 @@
 //!
 //! Kept free of GTK widget dependencies so every edge case can be unit-tested headlessly.
 
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,10 +14,13 @@ use ctrl87_core::asset_partition::{DisplaySlot, FLAG_MONO_GRADIENT, MAX_DISPLAY_
 use ctrl87_core::assets::display::{self, COLS, Frame, ROWS};
 use ctrl87_core::assets::extractor::{ExtractorRegistry, SlotOrigin};
 use ctrl87_core::assets::media::{DEFAULT_ANIMATION_DELAY_MS, DownscaleFilter, MediaImportOptions, ScaleMode};
-use ctrl87_core::config::{DEEP_SLEEP_MAX_SECS, DEEP_SLEEP_MIN_SECS, DeepSleep, KeyboardConfig};
+use ctrl87_core::config::{
+    BatteryChargeState, BatteryStatus, CrashLogStatus, DEEP_SLEEP_MAX_SECS, DEEP_SLEEP_MIN_SECS, DeepSleep,
+    FirmwareInfo, IDLE_DIM_DEFAULT_SECS, IDLE_DIM_PCT_DEFAULT, IDLE_OFF_DEFAULT_SECS, KeyboardConfig, PerKeyColors,
+    SlowSleepMode, WirelessOutput, ZoneColour,
+};
 use ctrl87_core::device::DeviceState;
-use ctrl87_core::flashmap;
-use ctrl87_core::write::WritePlan;
+use ctrl87_core::key_layout::{CTRL87_KEY_COUNT, CTRL87_KEYS};
 use serde::{Deserialize, Serialize};
 
 /// Playback speed step size in percentage points (`10%` = `0.1×`).
@@ -77,11 +79,190 @@ impl ConfigViewState {
 pub const DISPLAY_LABELS_SUBTITLE: &str = "Show the key you press on the 16 × 12 dot-matrix display (saved to flash; \
      turn off when typing passwords)";
 /// Default subtitle for the "Automatic Deep Sleep" switch row.
-pub const DEEP_SLEEP_SUBTITLE: &str = "Enter deep sleep after being idle on battery (RAM-only on current firmware; \
-     resets to off after reboot)";
+pub const DEEP_SLEEP_SUBTITLE: &str =
+    "Enter deep sleep after being idle on battery (persists across reboots and Bank A flashes)";
 /// Subtitle shown on a live configuration row when the connected firmware does not report that setting.
 pub const UNSUPPORTED_FIRMWARE_SUBTITLE: &str =
     "Not supported by the installed firmware (update Ctrl87 firmware to enable)";
+
+/// Ordered UI labels for firmware speed (`0..=4` where firmware `4` is slowest and `0` is fastest).
+pub const SPEED_LABELS: [&str; 5] = ["Slowest", "Slow", "Normal", "Fast", "Fastest"];
+
+/// Ordered UI labels for the Active Output combo row.
+pub const WIRELESS_OUTPUT_LABELS: [&str; 5] = ["USB", "2.4 GHz Dongle", "Bluetooth 1", "Bluetooth 2", "Bluetooth 3"];
+
+/// Maps a firmware speed (`0` = fastest .. `4` = slowest) to a UI combo index (`0` = Slowest .. `4` = Fastest).
+#[must_use]
+pub const fn firmware_speed_to_ui(fw_speed: u8) -> u32 {
+    let clamped = if fw_speed > 4 { 4 } else { fw_speed };
+    4u32.saturating_sub(clamped as u32)
+}
+
+/// Maps a UI speed combo index (`0` = Slowest .. `4` = Fastest) to a firmware speed (`4`..=`0`).
+#[must_use]
+pub const fn ui_speed_to_firmware(ui_idx: u32) -> u8 {
+    match ui_idx {
+        0 => 4,
+        1 => 3,
+        2 => 2,
+        3 => 1,
+        _ => 0,
+    }
+}
+
+/// Maps a [`WirelessOutput`] to its combo row index (`0..=4`).
+#[must_use]
+pub const fn wireless_output_to_combo(out: WirelessOutput) -> u32 {
+    match out {
+        WirelessOutput::Usb => 0,
+        WirelessOutput::Radio24G => 1,
+        WirelessOutput::Ble(1) => 2,
+        WirelessOutput::Ble(2) => 3,
+        WirelessOutput::Ble(_) => 4,
+    }
+}
+
+/// Maps a combo row index (`0..=4`) to its [`WirelessOutput`].
+#[must_use]
+pub const fn combo_to_wireless_output(idx: u32) -> WirelessOutput {
+    match idx {
+        1 => WirelessOutput::Radio24G,
+        2 => WirelessOutput::Ble(1),
+        3 => WirelessOutput::Ble(2),
+        4 => WirelessOutput::Ble(3),
+        _ => WirelessOutput::Usb,
+    }
+}
+
+/// Formats an unsigned integer with thousands commas (e.g. `15980` → `"15,980"`).
+#[must_use]
+pub fn format_commas(n: u32) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Pure presentation for the Firmware & Diagnostics Info dialog (Issue #9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirmwareInfoDisplay {
+    /// Firmware version string.
+    pub version: String,
+    /// Formatted stack headroom (e.g. `"15,980 / 24,576 B"`).
+    pub stack_text: String,
+    /// USB state string (e.g. `"Configured"`).
+    pub usb_state: String,
+    /// Optional compiled diagnostic feature flags (`(crash, logs, console)`).
+    pub diag_flags: Option<(bool, bool, bool)>,
+}
+
+impl FirmwareInfoDisplay {
+    /// Builds dialog display strings from a parsed [`FirmwareInfo`].
+    #[must_use]
+    pub fn from_info(info: &FirmwareInfo) -> Self {
+        let stack_text = match (info.stack_free, info.stack_total) {
+            (Some(free), Some(total)) => format!("{} / {} B", format_commas(free), format_commas(total)),
+            _ => String::from("Not reported"),
+        };
+        let usb_state = info.usb_state.clone().unwrap_or_else(|| String::from("Not reported"));
+        let diag_flags = info.diag.map(|d| (d.crash, d.logs, d.console));
+        Self { version: info.version.clone(), stack_text, usb_state, diag_flags }
+    }
+}
+
+/// Pure presentation for the Battery row (Issue #6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatteryDisplay {
+    /// Symbolic icon name (`battery-level-*-symbolic` / `battery-full-charged-symbolic`).
+    pub icon_name: &'static str,
+    /// Row title (e.g. `"Battery — 84%"`).
+    pub title: String,
+    /// Row subtitle (e.g. `"4056 mV · Charging"`).
+    pub subtitle: String,
+}
+
+impl BatteryDisplay {
+    /// Formats a [`BatteryStatus`] into icon, title, and subtitle.
+    #[must_use]
+    pub fn from_status(status: Option<BatteryStatus>) -> Self {
+        let Some(bat) = status else {
+            return Self {
+                icon_name: "battery-missing-symbolic",
+                title: String::from("Battery"),
+                subtitle: String::from("Unavailable"),
+            };
+        };
+        let rounded = (bat.percent / 10) * 10;
+        let icon_name = match (bat.state, rounded) {
+            (BatteryChargeState::Full, _) => "battery-full-charged-symbolic",
+            (BatteryChargeState::Charging, 100) => "battery-level-100-charged-symbolic",
+            (BatteryChargeState::Charging, 90) => "battery-level-90-charging-symbolic",
+            (BatteryChargeState::Charging, 80) => "battery-level-80-charging-symbolic",
+            (BatteryChargeState::Charging, 70) => "battery-level-70-charging-symbolic",
+            (BatteryChargeState::Charging, 60) => "battery-level-60-charging-symbolic",
+            (BatteryChargeState::Charging, 50) => "battery-level-50-charging-symbolic",
+            (BatteryChargeState::Charging, 40) => "battery-level-40-charging-symbolic",
+            (BatteryChargeState::Charging, 30) => "battery-level-30-charging-symbolic",
+            (BatteryChargeState::Charging, 20) => "battery-level-20-charging-symbolic",
+            (BatteryChargeState::Charging, 10) => "battery-level-10-charging-symbolic",
+            (BatteryChargeState::Charging, _) => "battery-level-0-charging-symbolic",
+            (BatteryChargeState::Discharging, 100) => "battery-level-100-symbolic",
+            (BatteryChargeState::Discharging, 90) => "battery-level-90-symbolic",
+            (BatteryChargeState::Discharging, 80) => "battery-level-80-symbolic",
+            (BatteryChargeState::Discharging, 70) => "battery-level-70-symbolic",
+            (BatteryChargeState::Discharging, 60) => "battery-level-60-symbolic",
+            (BatteryChargeState::Discharging, 50) => "battery-level-50-symbolic",
+            (BatteryChargeState::Discharging, 40) => "battery-level-40-symbolic",
+            (BatteryChargeState::Discharging, 30) => "battery-level-30-symbolic",
+            (BatteryChargeState::Discharging, 20) => "battery-level-20-symbolic",
+            (BatteryChargeState::Discharging, 10) => "battery-level-10-symbolic",
+            (BatteryChargeState::Discharging, _) => "battery-level-0-symbolic",
+        };
+        let state_label = match bat.state {
+            BatteryChargeState::Charging => "Charging",
+            BatteryChargeState::Full => "Fully Charged",
+            BatteryChargeState::Discharging => "On Battery",
+        };
+        let subtitle = if bat.millivolts > 0 {
+            format!("{} mV · {state_label}", bat.millivolts)
+        } else {
+            String::from(state_label)
+        };
+        Self { icon_name, title: format!("Battery — {}%", bat.percent), subtitle }
+    }
+}
+
+/// Remembered last non-zero / last fixed values used when toggling switches back on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigRememberedValues {
+    /// Last non-zero deep sleep timeout in seconds.
+    pub deep_sleep_secs: u16,
+    /// Last non-zero lighting idle dim timeout in seconds.
+    pub dim_after_secs: u16,
+    /// Last non-zero lighting idle shutoff timeout in seconds.
+    pub off_after_secs: u16,
+    /// Last fixed display preset colour index (`0..=7`).
+    pub display_colour: u8,
+    /// Last fixed Esc logo preset colour index (`0..=7`).
+    pub logo_colour: u8,
+}
+
+impl Default for ConfigRememberedValues {
+    fn default() -> Self {
+        Self {
+            deep_sleep_secs: ctrl87_core::config::DEEP_SLEEP_DEFAULT_SECS,
+            dim_after_secs: IDLE_DIM_DEFAULT_SECS,
+            off_after_secs: IDLE_OFF_DEFAULT_SECS,
+            display_colour: 4,
+            logo_colour: 4,
+        }
+    }
+}
 
 /// Pure UI presentation for every control on the Configuration page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,12 +276,78 @@ pub struct ConfigControlsState {
     pub status_css_class: Option<&'static str>,
     /// Whether the Refresh button is sensitive.
     pub refresh_sensitive: bool,
+
+    // --- Battery & Wireless (Issue #6) ---
+    /// Battery row presentation.
+    pub battery: BatteryDisplay,
+    /// Whether the Active Output combo is sensitive.
+    pub wireless_output_sensitive: bool,
+    /// Selected index for Active Output combo (`0..=4`).
+    pub wireless_output_index: u32,
+    /// Whether wireless pairing buttons (2.4 GHz & BT1–3) are sensitive.
+    pub wireless_pairing_sensitive: bool,
+
+    // --- Display (Issue #2) ---
+    /// Whether the Display On/Off switch is sensitive.
+    pub display_on_sensitive: bool,
+    /// Active state of the Display On/Off switch.
+    pub display_on_active: bool,
+    /// Subtitle for the Display On/Off switch.
+    pub display_on_subtitle: &'static str,
+    /// Whether Display dependent controls (slot, brightness, speed, rainbow) are sensitive.
+    pub display_details_sensitive: bool,
+    /// Active display slot (`0..=slot_count`).
+    pub display_slot: u8,
+    /// Available Bank B display slot count.
+    pub display_slot_count: u8,
+    /// Display brightness level (`0..=4`).
+    pub display_level: u8,
+    /// Display speed UI index (`0` = Slowest .. `4` = Fastest).
+    pub display_speed_ui: u32,
+    /// Display rainbow active state.
+    pub display_rainbow_active: bool,
+    /// Whether Display fixed colour combo is sensitive.
+    pub display_colour_sensitive: bool,
+    /// Selected fixed display colour (`0..=7`).
+    pub display_colour_index: u32,
     /// Whether the "Show Key Labels on Display" switch is sensitive.
     pub display_labels_sensitive: bool,
     /// Active state of the "Show Key Labels on Display" switch.
     pub display_labels_active: bool,
     /// Subtitle shown on the "Show Key Labels on Display" switch row.
     pub display_labels_subtitle: &'static str,
+
+    // --- Esc Logo LEDs (Issue #3) ---
+    /// Whether the Esc Logo switch is sensitive.
+    pub logo_on_sensitive: bool,
+    /// Active state of the Esc Logo switch.
+    pub logo_on_active: bool,
+    /// Subtitle for the Esc Logo switch.
+    pub logo_on_subtitle: &'static str,
+    /// Whether Logo effect mode & brightness are sensitive.
+    pub logo_mode_sensitive: bool,
+    /// Selected Logo effect mode index (`0..=5`).
+    pub logo_mode_index: u32,
+    /// Logo brightness level (`0..=5`).
+    pub logo_level: u8,
+    /// Whether Logo speed is sensitive.
+    pub logo_speed_sensitive: bool,
+    /// Logo speed UI index (`0` = Slowest .. `4` = Fastest).
+    pub logo_speed_ui: u32,
+    /// Whether Logo rainbow switch is sensitive.
+    pub logo_rainbow_sensitive: bool,
+    /// Logo rainbow active state.
+    pub logo_rainbow_active: bool,
+    /// Whether Logo fixed colour combo is sensitive.
+    pub logo_colour_sensitive: bool,
+    /// Selected fixed logo colour (`0..=7`).
+    pub logo_colour_index: u32,
+
+    // --- Per-Key Backlight (Issue #5) ---
+    /// Whether the "Per-Key Static Colours" entry row is sensitive.
+    pub per_key_sensitive: bool,
+
+    // --- Power & Sleep (Issue #4) ---
     /// Whether the "Automatic Deep Sleep" switch is sensitive.
     pub deep_sleep_switch_sensitive: bool,
     /// Active state of the "Automatic Deep Sleep" switch.
@@ -111,85 +358,435 @@ pub struct ConfigControlsState {
     pub deep_sleep_timeout_sensitive: bool,
     /// Value shown in the "Idle Timeout (seconds)" spin row.
     pub deep_sleep_timeout_secs: u16,
+    /// Whether lighting idle dim/off switches are sensitive.
+    pub lighting_idle_sensitive: bool,
+    /// Subtitle for lighting idle dim switch.
+    pub lighting_dim_subtitle: &'static str,
+    /// Dim lighting when idle switch active.
+    pub lighting_dim_active: bool,
+    /// Whether Dim After & Dimmed Brightness spins are sensitive.
+    pub lighting_dim_params_sensitive: bool,
+    /// Dim After seconds (`10..=3600`).
+    pub lighting_dim_secs: u16,
+    /// Dimmed brightness percent (`5..=90`).
+    pub lighting_dim_percent: u8,
+    /// Turn off lighting when idle switch active.
+    pub lighting_off_active: bool,
+    /// Whether Turn Off After spin is sensitive.
+    pub lighting_off_param_sensitive: bool,
+    /// Turn Off After seconds (`10..=3600`).
+    pub lighting_off_secs: u16,
+    /// Whether Idle Clock Scaling combo is sensitive.
+    pub slow_sleep_sensitive: bool,
+    /// Selected Idle Clock Scaling combo index (`0..=2`).
+    pub slow_sleep_index: u32,
+
+    // --- Maintenance & Diagnostics (Issue #7) ---
+    /// Crash log row icon name.
+    pub crash_icon: &'static str,
+    /// Optional CSS class for crash log icon (`Some("warning")` when crash recorded).
+    pub crash_css_class: Option<&'static str>,
+    /// Crash log row subtitle.
+    pub crash_subtitle: String,
+    /// Whether Crash Log "View…" button is sensitive.
+    pub crash_view_sensitive: bool,
+    /// Whether Keymap Reset "Reset…" button is sensitive.
+    pub keymap_reset_sensitive: bool,
 }
 
+const DISPLAY_ON_SUBTITLE: &str = "Turn the 16 × 12 dot-matrix display on or off";
+const LOGO_ON_SUBTITLE: &str = "Control the five LEDs beside the Esc key";
+const LIGHTING_DIM_SUBTITLE: &str = "Fade backlight and display after inactivity";
+
 impl ConfigControlsState {
-    /// Derives all widget sensitivity and value states from [`ConfigViewState`], `last_deep_sleep_secs`, and
-    /// `global_busy`.
+    /// Derives all widget sensitivity and value states from [`ConfigViewState`], remembered values, and `global_busy`.
     #[must_use]
-    pub fn from_state(state: &ConfigViewState, last_deep_sleep_secs: u16, global_busy: bool) -> Self {
-        let clamped_last = last_deep_sleep_secs.clamp(DEEP_SLEEP_MIN_SECS, DEEP_SLEEP_MAX_SECS);
+    #[allow(clippy::too_many_lines)]
+    pub fn from_state(state: &ConfigViewState, remembered: ConfigRememberedValues, global_busy: bool) -> Self {
+        let clamped_deep = remembered.deep_sleep_secs.clamp(DEEP_SLEEP_MIN_SECS, DEEP_SLEEP_MAX_SECS);
+        let clamped_dim = remembered.dim_after_secs.clamp(DEEP_SLEEP_MIN_SECS, DEEP_SLEEP_MAX_SECS);
+        let clamped_off = remembered.off_after_secs.clamp(DEEP_SLEEP_MIN_SECS, DEEP_SLEEP_MAX_SECS);
+        let mut base = Self {
+            status_subtitle: String::new(),
+            status_icon: "input-keyboard-symbolic",
+            status_css_class: None,
+            refresh_sensitive: false,
+            battery: BatteryDisplay::from_status(None),
+            wireless_output_sensitive: false,
+            wireless_output_index: 0,
+            wireless_pairing_sensitive: false,
+            display_on_sensitive: false,
+            display_on_active: false,
+            display_on_subtitle: DISPLAY_ON_SUBTITLE,
+            display_details_sensitive: false,
+            display_slot: 0,
+            display_slot_count: 0,
+            display_level: 2,
+            display_speed_ui: 2,
+            display_rainbow_active: true,
+            display_colour_sensitive: false,
+            display_colour_index: u32::from(remembered.display_colour.min(7)),
+            display_labels_sensitive: false,
+            display_labels_active: false,
+            display_labels_subtitle: DISPLAY_LABELS_SUBTITLE,
+            logo_on_sensitive: false,
+            logo_on_active: false,
+            logo_on_subtitle: LOGO_ON_SUBTITLE,
+            logo_mode_sensitive: false,
+            logo_mode_index: 1,
+            logo_level: 3,
+            logo_speed_sensitive: false,
+            logo_speed_ui: 2,
+            logo_rainbow_sensitive: false,
+            logo_rainbow_active: true,
+            logo_colour_sensitive: false,
+            logo_colour_index: u32::from(remembered.logo_colour.min(7)),
+            per_key_sensitive: false,
+            deep_sleep_switch_sensitive: false,
+            deep_sleep_switch_active: false,
+            deep_sleep_subtitle: DEEP_SLEEP_SUBTITLE,
+            deep_sleep_timeout_sensitive: false,
+            deep_sleep_timeout_secs: clamped_deep,
+            lighting_idle_sensitive: false,
+            lighting_dim_subtitle: LIGHTING_DIM_SUBTITLE,
+            lighting_dim_active: false,
+            lighting_dim_params_sensitive: false,
+            lighting_dim_secs: clamped_dim,
+            lighting_dim_percent: IDLE_DIM_PCT_DEFAULT,
+            lighting_off_active: false,
+            lighting_off_param_sensitive: false,
+            lighting_off_secs: clamped_off,
+            slow_sleep_sensitive: false,
+            slow_sleep_index: 2,
+            crash_icon: "dialog-information-symbolic",
+            crash_css_class: None,
+            crash_subtitle: String::from("Unavailable"),
+            crash_view_sensitive: false,
+            keymap_reset_sensitive: false,
+        };
+
         match state {
-            ConfigViewState::Unavailable { reason } => Self {
-                status_subtitle: reason.clone(),
-                status_icon: "dialog-warning-symbolic",
-                status_css_class: Some("warning"),
-                refresh_sensitive: !global_busy,
-                display_labels_sensitive: false,
-                display_labels_active: false,
-                display_labels_subtitle: DISPLAY_LABELS_SUBTITLE,
-                deep_sleep_switch_sensitive: false,
-                deep_sleep_switch_active: false,
-                deep_sleep_subtitle: DEEP_SLEEP_SUBTITLE,
-                deep_sleep_timeout_sensitive: false,
-                deep_sleep_timeout_secs: clamped_last,
-            },
-            ConfigViewState::Loading => Self {
-                status_subtitle: String::from("Reading settings from keyboard…"),
-                status_icon: "input-keyboard-symbolic",
-                status_css_class: None,
-                refresh_sensitive: false,
-                display_labels_sensitive: false,
-                display_labels_active: false,
-                display_labels_subtitle: DISPLAY_LABELS_SUBTITLE,
-                deep_sleep_switch_sensitive: false,
-                deep_sleep_switch_active: false,
-                deep_sleep_subtitle: DEEP_SLEEP_SUBTITLE,
-                deep_sleep_timeout_sensitive: false,
-                deep_sleep_timeout_secs: clamped_last,
-            },
+            ConfigViewState::Unavailable { reason } => {
+                base.status_subtitle.clone_from(reason);
+                base.status_icon = "dialog-warning-symbolic";
+                base.status_css_class = Some("warning");
+                base.refresh_sensitive = !global_busy;
+                base
+            }
+            ConfigViewState::Loading => {
+                base.status_subtitle = String::from("Reading settings from keyboard…");
+                base
+            }
             ConfigViewState::Ready { config, applying } => {
                 let editable = !*applying && !global_busy;
-                let any_known = config.display_key_labels.is_some() || config.deep_sleep.is_some();
-                let (status_subtitle, status_icon, status_css_class) = if *applying {
-                    (String::from("Applying setting to keyboard…"), "input-keyboard-symbolic", None)
+                let any_known = config.display_key_labels.is_some()
+                    || config.display.is_some()
+                    || config.logo.is_some()
+                    || config.deep_sleep.is_some()
+                    || config.lighting_idle.is_some()
+                    || config.battery.is_some()
+                    || config.wireless.is_some();
+                if *applying {
+                    base.status_subtitle = String::from("Applying setting to keyboard…");
                 } else if any_known {
-                    (String::from("Connected — live settings loaded"), "object-select-symbolic", Some("success"))
+                    base.status_subtitle = String::from("Connected — live settings loaded");
+                    base.status_icon = "object-select-symbolic";
+                    base.status_css_class = Some("success");
                 } else {
-                    (
-                        String::from("Connected — firmware did not report configurable settings"),
-                        "dialog-warning-symbolic",
-                        Some("warning"),
-                    )
-                };
-                let deep_sleep_active = matches!(config.deep_sleep, Some(DeepSleep::AfterSeconds(_)));
-                let deep_sleep_timeout_secs = match config.deep_sleep {
-                    Some(DeepSleep::AfterSeconds(secs)) => secs.clamp(DEEP_SLEEP_MIN_SECS, DEEP_SLEEP_MAX_SECS),
-                    _ => clamped_last,
-                };
-                let display_labels_subtitle = if config.display_key_labels.is_some() {
+                    base.status_subtitle = String::from("Connected — firmware did not report configurable settings");
+                    base.status_icon = "dialog-warning-symbolic";
+                    base.status_css_class = Some("warning");
+                }
+                base.refresh_sensitive = editable;
+
+                // Battery & Wireless
+                base.battery = BatteryDisplay::from_status(config.battery);
+                if let Some(wl) = config.wireless {
+                    base.wireless_output_sensitive = editable;
+                    base.wireless_output_index = wireless_output_to_combo(wl.output);
+                    base.wireless_pairing_sensitive = editable;
+                }
+
+                // Display
+                if let Some(d) = config.display {
+                    base.display_on_sensitive = editable;
+                    base.display_on_active = d.on;
+                    base.display_details_sensitive = editable && d.on;
+                    base.display_slot = d.slot;
+                    base.display_slot_count = d.slot_count;
+                    base.display_level = d.level;
+                    base.display_speed_ui = firmware_speed_to_ui(d.speed);
+                    match d.colour {
+                        ZoneColour::Rainbow => {
+                            base.display_rainbow_active = true;
+                            base.display_colour_sensitive = false;
+                        }
+                        ZoneColour::Fixed(idx) => {
+                            base.display_rainbow_active = false;
+                            base.display_colour_sensitive = editable && d.on;
+                            base.display_colour_index = u32::from(idx.min(7));
+                        }
+                    }
+                } else {
+                    base.display_on_subtitle = UNSUPPORTED_FIRMWARE_SUBTITLE;
+                }
+                base.display_labels_sensitive = editable && config.display_key_labels.is_some();
+                base.display_labels_active = config.display_key_labels.unwrap_or(false);
+                base.display_labels_subtitle = if config.display_key_labels.is_some() {
                     DISPLAY_LABELS_SUBTITLE
                 } else {
                     UNSUPPORTED_FIRMWARE_SUBTITLE
                 };
-                let deep_sleep_subtitle =
-                    if config.deep_sleep.is_some() { DEEP_SLEEP_SUBTITLE } else { UNSUPPORTED_FIRMWARE_SUBTITLE };
-                Self {
-                    status_subtitle,
-                    status_icon,
-                    status_css_class,
-                    refresh_sensitive: editable,
-                    display_labels_sensitive: editable && config.display_key_labels.is_some(),
-                    display_labels_active: config.display_key_labels.unwrap_or(false),
-                    display_labels_subtitle,
-                    deep_sleep_switch_sensitive: editable && config.deep_sleep.is_some(),
-                    deep_sleep_switch_active: deep_sleep_active,
-                    deep_sleep_subtitle,
-                    deep_sleep_timeout_sensitive: editable && deep_sleep_active,
-                    deep_sleep_timeout_secs,
+
+                // Esc Logo LEDs
+                if let Some(l) = config.logo {
+                    base.logo_on_sensitive = editable;
+                    base.logo_on_active = l.on;
+                    base.logo_mode_sensitive = editable && l.on;
+                    base.logo_mode_index = u32::from(l.mode.as_u8());
+                    base.logo_level = l.level;
+                    base.logo_speed_sensitive = editable && l.on && l.mode.uses_speed();
+                    base.logo_speed_ui = firmware_speed_to_ui(l.speed);
+                    let uses_colour = l.mode.uses_colour();
+                    base.logo_rainbow_sensitive = editable && l.on && uses_colour;
+                    match l.colour {
+                        ZoneColour::Rainbow => {
+                            base.logo_rainbow_active = true;
+                            base.logo_colour_sensitive = false;
+                        }
+                        ZoneColour::Fixed(idx) => {
+                            base.logo_rainbow_active = false;
+                            base.logo_colour_sensitive = editable && l.on && uses_colour;
+                            base.logo_colour_index = u32::from(idx.min(7));
+                        }
+                    }
+                } else {
+                    base.logo_on_subtitle = UNSUPPORTED_FIRMWARE_SUBTITLE;
                 }
+
+                // Per-Key Backlight editor
+                base.per_key_sensitive = editable;
+
+                // Power & Sleep
+                let deep_sleep_active = matches!(config.deep_sleep, Some(DeepSleep::AfterSeconds(_)));
+                base.deep_sleep_switch_sensitive = editable && config.deep_sleep.is_some();
+                base.deep_sleep_switch_active = deep_sleep_active;
+                base.deep_sleep_subtitle =
+                    if config.deep_sleep.is_some() { DEEP_SLEEP_SUBTITLE } else { UNSUPPORTED_FIRMWARE_SUBTITLE };
+                base.deep_sleep_timeout_sensitive = editable && deep_sleep_active;
+                base.deep_sleep_timeout_secs = match config.deep_sleep {
+                    Some(DeepSleep::AfterSeconds(secs)) => secs.clamp(DEEP_SLEEP_MIN_SECS, DEEP_SLEEP_MAX_SECS),
+                    _ => clamped_deep,
+                };
+
+                if let Some(idle) = config.lighting_idle {
+                    base.lighting_idle_sensitive = editable;
+                    let dim_on = idle.dim_after_secs > 0;
+                    let off_on = idle.off_after_secs > 0;
+                    base.lighting_dim_active = dim_on;
+                    base.lighting_dim_params_sensitive = editable && dim_on;
+                    base.lighting_dim_secs = if dim_on {
+                        idle.dim_after_secs.clamp(DEEP_SLEEP_MIN_SECS, DEEP_SLEEP_MAX_SECS)
+                    } else {
+                        clamped_dim
+                    };
+                    base.lighting_dim_percent = idle.dim_percent;
+                    base.lighting_off_active = off_on;
+                    base.lighting_off_param_sensitive = editable && off_on;
+                    base.lighting_off_secs = if off_on {
+                        idle.off_after_secs.clamp(DEEP_SLEEP_MIN_SECS, DEEP_SLEEP_MAX_SECS)
+                    } else {
+                        clamped_off
+                    };
+                } else {
+                    base.lighting_dim_subtitle = UNSUPPORTED_FIRMWARE_SUBTITLE;
+                }
+
+                if let Some(slow) = config.slow_sleep {
+                    base.slow_sleep_sensitive = editable;
+                    base.slow_sleep_index = match slow {
+                        SlowSleepMode::Off => 0,
+                        SlowSleepMode::Pll => 1,
+                        SlowSleepMode::Idle => 2,
+                    };
+                }
+
+                // Maintenance & Diagnostics
+                match &config.crash_log {
+                    Some(CrashLogStatus::Available { has_crash: true, crashes, .. }) => {
+                        base.crash_icon = "dialog-warning-symbolic";
+                        base.crash_css_class = Some("warning");
+                        base.crash_subtitle = format!("Crash record stored on keyboard ({crashes} recorded)");
+                        base.crash_view_sensitive = editable;
+                    }
+                    Some(CrashLogStatus::Available { has_crash: false, .. }) => {
+                        base.crash_icon = "dialog-information-symbolic";
+                        base.crash_css_class = None;
+                        base.crash_subtitle = String::from("No crash recorded");
+                        base.crash_view_sensitive = editable;
+                    }
+                    Some(CrashLogStatus::Unavailable) => {
+                        base.crash_icon = "dialog-information-symbolic";
+                        base.crash_css_class = None;
+                        base.crash_subtitle = String::from("Stripped in this firmware build (diag-crash disabled)");
+                        base.crash_view_sensitive = false;
+                    }
+                    None => {
+                        base.crash_subtitle = String::from("Not reported by this firmware");
+                        base.crash_view_sensitive = false;
+                    }
+                }
+                base.keymap_reset_sensitive = editable;
+
+                base
             }
         }
+    }
+}
+
+/// Direction for keyboard navigation inside the Per-Key Static RGB Editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavDir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Quick palette swatches offered in the Per-Key Static RGB Editor.
+pub const PER_KEY_SWATCHES: [(&str, [u8; 3]); 10] = [
+    ("Off", [0x00, 0x00, 0x00]),
+    ("White", [0xFF, 0xFF, 0xFF]),
+    ("Red", [0xFF, 0x20, 0x20]),
+    ("Orange", [0xFF, 0x80, 0x00]),
+    ("Yellow", [0xFF, 0xE0, 0x00]),
+    ("Green", [0x00, 0xE0, 0x40]),
+    ("Cyan", [0x00, 0xD8, 0xFF]),
+    ("Blue", [0x20, 0x60, 0xFF]),
+    ("Purple", [0x90, 0x30, 0xFF]),
+    ("Pink", [0xFF, 0x40, 0xB0]),
+];
+
+/// Pure headless state for the Per-Key Static RGB Editor (Issue #5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PerKeyEditorState {
+    /// Colours originally loaded from the keyboard (or last saved).
+    pub saved: PerKeyColors,
+    /// Current working buffer of 84 key colours.
+    pub current: PerKeyColors,
+    /// Active paint colour.
+    pub active_color: [u8; 3],
+    /// Currently focused key index (`0..84`) for keyboard navigation.
+    pub focused_key: usize,
+    /// Whether live preview is enabled.
+    pub live_preview: bool,
+}
+
+impl PerKeyEditorState {
+    /// Creates an editor initialized with the keyboard's stored per-key colours.
+    #[must_use]
+    pub fn new(initial: PerKeyColors) -> Self {
+        Self {
+            saved: initial.clone(),
+            current: initial,
+            active_color: [0x00, 0xD8, 0xFF],
+            focused_key: 0,
+            live_preview: true,
+        }
+    }
+
+    /// Returns `true` when any key differs from `saved`.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.current != self.saved
+    }
+
+    /// Marks the current buffer as saved.
+    pub fn mark_saved(&mut self) {
+        self.saved = self.current.clone();
+    }
+
+    /// Paints key `idx` with `active_color`; returns `true` if its colour actually changed.
+    pub fn paint(&mut self, idx: usize) -> bool {
+        if idx >= CTRL87_KEY_COUNT || self.current.keys[idx] == self.active_color {
+            return false;
+        }
+        self.current.keys[idx] = self.active_color;
+        true
+    }
+
+    /// Picks key `idx`'s colour as the new `active_color`.
+    pub fn eyedrop(&mut self, idx: usize) -> Option<[u8; 3]> {
+        let c = *self.current.keys.get(idx)?;
+        self.active_color = c;
+        Some(c)
+    }
+
+    /// Fills all 84 keys with `active_color`.
+    pub fn fill_all(&mut self) {
+        self.current.keys.fill(self.active_color);
+    }
+
+    /// Clears all 84 keys to `#000000` (Off).
+    pub fn clear_all(&mut self) {
+        self.current.keys.fill([0, 0, 0]);
+    }
+
+    /// Hit-tests keyboard coordinates in key units (`x ∈ [0, 18.5]`, `y ∈ [0, 6.25]`) and returns key index `0..84`.
+    #[must_use]
+    pub fn hit_test(u_x: f32, u_y: f32) -> Option<usize> {
+        for key in &CTRL87_KEYS {
+            if u_x >= key.x && u_x <= key.x + key.w && u_y >= key.y && u_y <= key.y + 1.0 {
+                return Some(usize::from(key.index));
+            }
+        }
+        None
+    }
+
+    /// Moves keyboard focus to the nearest key in `dir`.
+    pub fn navigate(&mut self, dir: NavDir) -> usize {
+        let cur = CTRL87_KEYS[self.focused_key];
+        let cx = cur.x + cur.w * 0.5;
+        let cy = cur.y + 0.5;
+
+        let mut best: Option<(usize, f32)> = None;
+        for key in &CTRL87_KEYS {
+            let idx = usize::from(key.index);
+            if idx == self.focused_key {
+                continue;
+            }
+            let kx = key.x + key.w * 0.5;
+            let ky = key.y + 0.5;
+            let dx = kx - cx;
+            let dy = ky - cy;
+            let matches = match dir {
+                NavDir::Left => key.row == cur.row && dx < -0.1,
+                NavDir::Right => key.row == cur.row && dx > 0.1,
+                NavDir::Up => dy < -0.5,
+                NavDir::Down => dy > 0.5,
+            };
+            if !matches {
+                continue;
+            }
+            let score = match dir {
+                NavDir::Left | NavDir::Right => dx.abs(),
+                NavDir::Up | NavDir::Down => dy.abs() * 2.0 + dx.abs(),
+            };
+            if best.is_none_or(|(_, s)| score < s) {
+                best = Some((idx, score));
+            }
+        }
+        if let Some((next, _)) = best {
+            self.focused_key = next;
+        }
+        self.focused_key
+    }
+
+    /// Returns `true` if a keycap legend over `rgb` should be drawn dark (high luminance fill).
+    #[must_use]
+    pub fn legend_should_be_dark(rgb: [u8; 3]) -> bool {
+        let lum = 0.299 * f32::from(rgb[0]) + 0.587 * f32::from(rgb[1]) + 0.114 * f32::from(rgb[2]);
+        lum > 145.0
     }
 }
 
@@ -917,20 +1514,14 @@ pub fn format_speed_label(speed_percent: u16) -> String {
 #[must_use]
 pub fn format_plan(
     backup: Option<(&Path, &str)>,
-    plan: &WritePlan,
     boot_area_differs: bool,
     asset_pack_bytes: Option<usize>,
     vendor_overwrites_assets_warning: bool,
 ) -> String {
-    let mut s = String::new();
-    match backup {
-        Some((backup_path, backup_sha)) => {
-            let short_sha = if backup_sha.len() >= 12 { &backup_sha[..12] } else { backup_sha };
-            let _ = writeln!(s, "Backup saved: {} (SHA-256 {short_sha}…)", backup_path.display());
-        }
-        None => {
-            let _ = writeln!(s, "Backup: skipped (flash read for bootloader check and sector diffing)");
-        }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some((backup_path, backup_sha)) = backup {
+        let short_sha = if backup_sha.len() >= 12 { &backup_sha[..12] } else { backup_sha };
+        parts.push(format!("Backup saved: {} (SHA-256 {short_sha}…)", backup_path.display()));
     }
 
     if let Some(pack_len) = asset_pack_bytes {
@@ -938,44 +1529,32 @@ pub fn format_plan(
         let used_kib = pack_len as f64 / 1024.0;
         #[allow(clippy::cast_precision_loss)]
         let max_kib = MAX_SIZE as f64 / 1024.0;
-        let _ = writeln!(
-            s,
+        parts.push(format!(
             "Asset Partition: {used_kib:.1} / {max_kib:.0} KiB ({} / {} B)",
             format_bytes_commas(pack_len),
             format_bytes_commas(MAX_SIZE),
-        );
+        ));
     }
 
     if vendor_overwrites_assets_warning {
-        let _ = writeln!(
-            s,
-            "\nWarning: installing vendor firmware in Bank B overwrites any Bank B Asset Partition (0x78000–0xED000)."
-        );
+        parts.push(String::from("Warning: installing vendor firmware overwrites the Asset Partition."));
     }
 
-    let _ = writeln!(s, "\nWill erase and program {:#x} bytes ({} run(s)):", plan.bytes(), plan.runs.len());
-    for run in &plan.runs {
-        let _ = writeln!(s, "  {:#08x}..{:#08x}  {}", run.start, run.end, flashmap::region_name(run.start));
-    }
-    if let Some(bank) = plan.boot.boots {
-        let _ = writeln!(s, "\nAfterwards the keyboard will boot bank {bank:?}.");
-    }
     if boot_area_differs {
-        let _ = writeln!(s, "Note: the backup's boot area (0x0–0x2000) differs and will not be written.");
+        parts.push(String::from("Note: the backup's boot area differs and will not be written."));
     }
-    let _ = write!(
-        s,
-        "\nBefore writing: ensure the USB cable is seated firmly directly in the computer, the battery is charged, \
-         and do not touch the keyboard until it restarts."
-    );
-    s
+
+    parts.push(String::from(
+        "Before writing: ensure the USB cable is seated firmly directly in the computer, the battery is charged, \
+         and do not touch the keyboard until it restarts.",
+    ));
+    parts.join("\n\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ctrl87_core::asset_library::SlotBudget;
-    use ctrl87_core::flashmap::{Bank, BootReport};
 
     fn sample_budget(total_bytes: usize, enabled_slot_count: usize, slots: Vec<SlotBudget>) -> BudgetSummary {
         BudgetSummary {
@@ -1192,21 +1771,18 @@ mod tests {
     }
 
     #[test]
-    fn format_plan_includes_budget_and_vendor_warning() {
-        let plan = WritePlan {
-            after: Vec::new(),
-            runs: std::iter::once(0x78000..0x81000).collect(),
-            boot: BootReport { banks: None, boots: Some(Bank::A) },
-        };
-        let summary =
-            format_plan(Some((Path::new("/tmp/bak.bin"), "0123456789abcdef")), &plan, false, Some(36_314), true);
+    fn format_plan_is_concise_and_keeps_actionable_warnings() {
+        let summary = format_plan(Some((Path::new("/tmp/bak.bin"), "0123456789abcdef")), false, Some(36_314), true);
+        assert!(summary.contains("Backup saved: /tmp/bak.bin"), "summary:\n{summary}");
         assert!(summary.contains("35.5 / 468 KiB"), "summary:\n{summary}");
         assert!(summary.contains("Asset Partition"), "summary:\n{summary}");
-        assert!(summary.contains("overwrites any Bank B Asset Partition"), "summary:\n{summary}");
-        assert!(summary.contains("boot bank A"), "summary:\n{summary}");
+        assert!(summary.contains("overwrites the Asset Partition"), "summary:\n{summary}");
+        assert!(!summary.contains("bank A"), "summary:\n{summary}");
+        assert!(!summary.contains("run(s)"), "summary:\n{summary}");
 
-        let no_bak = format_plan(None, &plan, false, None, false);
-        assert!(no_bak.contains("Backup: skipped"), "summary:\n{no_bak}");
+        let no_bak = format_plan(None, false, None, false);
+        assert!(!no_bak.contains("Backup: skipped"), "summary:\n{no_bak}");
+        assert!(no_bak.starts_with("Before writing:"), "summary:\n{no_bak}");
     }
 
     #[test]
@@ -1399,29 +1975,37 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn config_controls_grey_out_when_unavailable_loading_applying_or_busy() {
+        let rem = ConfigRememberedValues::default();
         let ready_both = ConfigViewState::Ready {
-            config: KeyboardConfig { display_key_labels: Some(true), deep_sleep: Some(DeepSleep::AfterSeconds(300)) },
+            config: KeyboardConfig {
+                display_key_labels: Some(true),
+                deep_sleep: Some(DeepSleep::AfterSeconds(300)),
+                ..KeyboardConfig::default()
+            },
             applying: false,
         };
 
         // Unavailable: all editable controls greyed out, refresh enabled unless global_busy.
         let unavail = ConfigControlsState::from_state(
             &ConfigViewState::Unavailable { reason: "disconnected".into() },
-            600,
+            rem,
             false,
         );
         assert!(!unavail.display_labels_sensitive);
         assert!(!unavail.deep_sleep_switch_sensitive);
         assert!(!unavail.deep_sleep_timeout_sensitive);
+        assert!(!unavail.per_key_sensitive);
+        assert!(!unavail.keymap_reset_sensitive);
         assert!(unavail.refresh_sensitive);
 
         let unavail_busy =
-            ConfigControlsState::from_state(&ConfigViewState::Unavailable { reason: "disconnected".into() }, 600, true);
+            ConfigControlsState::from_state(&ConfigViewState::Unavailable { reason: "disconnected".into() }, rem, true);
         assert!(!unavail_busy.refresh_sensitive);
 
         // Loading: everything greyed out including refresh.
-        let loading = ConfigControlsState::from_state(&ConfigViewState::Loading, 600, false);
+        let loading = ConfigControlsState::from_state(&ConfigViewState::Loading, rem, false);
         assert!(!loading.refresh_sensitive);
         assert!(!loading.display_labels_sensitive);
         assert!(!loading.deep_sleep_switch_sensitive);
@@ -1433,10 +2017,11 @@ mod tests {
                 config: KeyboardConfig {
                     display_key_labels: Some(true),
                     deep_sleep: Some(DeepSleep::AfterSeconds(300)),
+                    ..KeyboardConfig::default()
                 },
                 applying: true,
             },
-            600,
+            rem,
             false,
         );
         assert!(!applying.refresh_sensitive);
@@ -1445,14 +2030,14 @@ mod tests {
         assert!(!applying.deep_sleep_timeout_sensitive);
 
         // Global busy while Ready: everything greyed out.
-        let busy = ConfigControlsState::from_state(&ready_both, 600, true);
+        let busy = ConfigControlsState::from_state(&ready_both, rem, true);
         assert!(!busy.refresh_sensitive);
         assert!(!busy.display_labels_sensitive);
         assert!(!busy.deep_sleep_switch_sensitive);
         assert!(!busy.deep_sleep_timeout_sensitive);
 
         // Ready with both settings known and deep sleep enabled.
-        let live = ConfigControlsState::from_state(&ready_both, 600, false);
+        let live = ConfigControlsState::from_state(&ready_both, rem, false);
         assert!(live.refresh_sensitive);
         assert!(live.display_labels_sensitive);
         assert!(live.display_labels_active);
@@ -1461,13 +2046,18 @@ mod tests {
         assert!(live.deep_sleep_timeout_sensitive);
         assert_eq!(live.deep_sleep_timeout_secs, 300);
 
-        // Ready with deep sleep Off: switch enabled & off, timeout spin disabled, preserves last_deep_sleep_secs.
+        // Ready with deep sleep Off: switch enabled & off, timeout spin disabled, preserves remembered secs.
+        let rem_420 = ConfigRememberedValues { deep_sleep_secs: 420, ..rem };
         let sleep_off = ConfigControlsState::from_state(
             &ConfigViewState::Ready {
-                config: KeyboardConfig { display_key_labels: Some(false), deep_sleep: Some(DeepSleep::Off) },
+                config: KeyboardConfig {
+                    display_key_labels: Some(false),
+                    deep_sleep: Some(DeepSleep::Off),
+                    ..KeyboardConfig::default()
+                },
                 applying: false,
             },
-            420,
+            rem_420,
             false,
         );
         assert!(sleep_off.display_labels_sensitive);
@@ -1480,10 +2070,10 @@ mod tests {
         // Ready with missing options: only known option is enabled and unsupported option explains why.
         let partial = ConfigControlsState::from_state(
             &ConfigViewState::Ready {
-                config: KeyboardConfig { display_key_labels: Some(true), deep_sleep: None },
+                config: KeyboardConfig { display_key_labels: Some(true), ..KeyboardConfig::default() },
                 applying: false,
             },
-            600,
+            rem,
             false,
         );
         assert_eq!(partial.status_icon, "object-select-symbolic");
@@ -1496,15 +2086,120 @@ mod tests {
 
         let missing_display = ConfigControlsState::from_state(
             &ConfigViewState::Ready {
-                config: KeyboardConfig { display_key_labels: None, deep_sleep: Some(DeepSleep::Off) },
+                config: KeyboardConfig { deep_sleep: Some(DeepSleep::Off), ..KeyboardConfig::default() },
                 applying: false,
             },
-            600,
+            rem,
             false,
         );
         assert!(!missing_display.display_labels_sensitive);
         assert_eq!(missing_display.display_labels_subtitle, UNSUPPORTED_FIRMWARE_SUBTITLE);
         assert!(missing_display.deep_sleep_switch_sensitive);
         assert_eq!(missing_display.deep_sleep_subtitle, DEEP_SLEEP_SUBTITLE);
+    }
+
+    #[test]
+    fn logo_mode_sensitivity_hides_inapplicable_controls() {
+        use ctrl87_core::config::LogoMode;
+        let rem = ConfigRememberedValues::default();
+        let make = |mode, colour| {
+            ConfigControlsState::from_state(
+                &ConfigViewState::Ready {
+                    config: KeyboardConfig {
+                        logo: Some(ctrl87_core::config::LogoConfig { on: true, mode, level: 3, speed: 2, colour }),
+                        ..KeyboardConfig::default()
+                    },
+                    applying: false,
+                },
+                rem,
+                false,
+            )
+        };
+        let static_fixed = make(LogoMode::Static, ZoneColour::Fixed(2));
+        assert!(!static_fixed.logo_speed_sensitive);
+        assert!(static_fixed.logo_rainbow_sensitive);
+        assert!(static_fixed.logo_colour_sensitive);
+
+        let wave_rainbow = make(LogoMode::Wave, ZoneColour::Rainbow);
+        assert!(wave_rainbow.logo_speed_sensitive);
+        assert!(wave_rainbow.logo_rainbow_sensitive);
+        assert!(!wave_rainbow.logo_colour_sensitive);
+
+        let match_esc = make(LogoMode::MatchEscKey, ZoneColour::Fixed(0));
+        assert!(!match_esc.logo_speed_sensitive);
+        assert!(!match_esc.logo_rainbow_sensitive);
+        assert!(!match_esc.logo_colour_sensitive);
+    }
+
+    #[test]
+    fn speed_and_wireless_combo_mappings_round_trip() {
+        for fw in 0..=4 {
+            assert_eq!(ui_speed_to_firmware(firmware_speed_to_ui(fw)), fw);
+        }
+        assert_eq!(firmware_speed_to_ui(4), 0); // Slowest
+        assert_eq!(firmware_speed_to_ui(0), 4); // Fastest
+
+        for out in [
+            WirelessOutput::Usb,
+            WirelessOutput::Radio24G,
+            WirelessOutput::Ble(1),
+            WirelessOutput::Ble(2),
+            WirelessOutput::Ble(3),
+        ] {
+            assert_eq!(combo_to_wireless_output(wireless_output_to_combo(out)), out);
+        }
+    }
+
+    #[test]
+    fn battery_and_firmware_info_formatting() {
+        let bat = BatteryDisplay::from_status(Some(BatteryStatus {
+            millivolts: 4056,
+            percent: 84,
+            state: BatteryChargeState::Charging,
+        }));
+        assert_eq!(bat.icon_name, "battery-level-80-charging-symbolic");
+        assert_eq!(bat.title, "Battery — 84%");
+        assert_eq!(bat.subtitle, "4056 mV · Charging");
+
+        let info = FirmwareInfo {
+            version: "M4 0.58.0 (RMK 0.9 + BLE)".into(),
+            stack_free: Some(15980),
+            stack_total: Some(24576),
+            diag: Some(ctrl87_core::config::DiagFeatures { crash: true, logs: true, console: false }),
+            usb_state: Some("Configured".into()),
+            output: Some("USB".into()),
+            radio_summary: Some("off".into()),
+        };
+        let disp = FirmwareInfoDisplay::from_info(&info);
+        assert_eq!(disp.stack_text, "15,980 / 24,576 B");
+        assert_eq!(disp.diag_flags, Some((true, true, false)));
+    }
+
+    #[test]
+    fn per_key_editor_paint_eyedrop_hit_test_and_navigation() {
+        let mut ed = PerKeyEditorState::new(PerKeyColors::default());
+        assert!(!ed.is_dirty());
+        ed.active_color = [0xFF, 0x80, 0x00];
+        assert!(ed.paint(0));
+        assert!(ed.is_dirty());
+        assert_eq!(ed.current.keys[0], [0xFF, 0x80, 0x00]);
+        assert!(!ed.paint(0)); // idempotent
+
+        ed.active_color = [0x00, 0x00, 0xFF];
+        assert_eq!(ed.eyedrop(0), Some([0xFF, 0x80, 0x00]));
+        assert_eq!(ed.active_color, [0xFF, 0x80, 0x00]);
+
+        // Hit-test Esc (0, 0) and Spacebar (6.0, 5.5)
+        assert_eq!(PerKeyEditorState::hit_test(0.5, 0.5), Some(0));
+        assert_eq!(PerKeyEditorState::hit_test(6.0, 5.5), Some(76));
+        assert_eq!(PerKeyEditorState::hit_test(16.5, 2.75), None); // display window gap
+
+        // Navigate from Esc (0) right -> F1 (1), down -> ` (16)
+        assert_eq!(ed.navigate(NavDir::Right), 1);
+        assert_eq!(ed.navigate(NavDir::Left), 0);
+        assert_eq!(ed.navigate(NavDir::Down), 16);
+
+        assert!(PerKeyEditorState::legend_should_be_dark([0xFF, 0xFF, 0xFF]));
+        assert!(!PerKeyEditorState::legend_should_be_dark([0x00, 0x00, 0x00]));
     }
 }

@@ -3,6 +3,21 @@
 All notable user-facing changes to Ctrl87 Flasher are documented here.
 Each release section (`## [vX.Y.Z]`) is published automatically as the GitHub Release notes.
 
+## [v1.5.0] - 2026-12-18
+
+### Highlights
+
+- **Full Live Configuration Tab:** Expanded the Configuration page (and `ctrl87` CLI) to control the keyboard's live runtime settings directly over USB:
+  - **16 × 12 Display Controls:** Toggle the dot-matrix display on or off, switch active Bank B animation slots (showing friendly Asset Library names when loaded), adjust brightness (`0–4`) and speed (`Slowest–Fastest`), and choose rainbow or fixed preset colours (`0–7`).
+  - **Esc Logo LED Controls:** Toggle the five Esc-adjacent logo LEDs, pick an effect mode (*Off*, *Wave*, *Colour Cycle*, *Breathing*, *Static*, *Match Esc Key*), and adjust brightness, speed, and colour.
+  - **Per-Key Static RGB Editor:** New visual 84-key CTRL87 colour editor with click-and-drag painting, right-click / Shift+click eyedropper, keyboard navigation, quick palette swatches, Fill/Clear, JSON import/export, and optional live preview on the keyboard.
+  - **Extended Power & Sleep Controls:** Configure automatic battery deep sleep (now persisted across reboots and Bank A flashes), lighting idle dim and shutoff timers, dimmed brightness percentage, and idle clock scaling under *Advanced Power Saving*.
+  - **Battery & Wireless Controls:** View live battery percentage, voltage, and charging state, switch the active output (*USB*, *2.4 GHz Dongle*, *Bluetooth 1–3*), and trigger 2.4 GHz or Bluetooth pairing.
+  - **Maintenance & Diagnostics:** View, copy, or clear stored keyboard crash logs, and reset RMK keymap and Vial settings with confirmation.
+- **Firmware & Diagnostics Info Dialog:** Replaced the top-right About button with an Information menu providing **Firmware & Diagnostics…** (firmware version, stack headroom, USB state, and compiled `diag-*` feature pills) alongside **About Ctrl87 Flasher**.
+- **CLI Support:** Added `ctrl87 info`, `ctrl87 config`, `ctrl87 wireless`, `ctrl87 crash`, and `ctrl87 keymap` subcommands.
+- **Cleaner Flash Confirmation Dialog:** Removed low-level hex sector runs, skipped-backup text, and bank-boot notes from the pre-write confirmation dialog so only actionable backup, Asset Partition, and safety messages are shown.
+
 ## [v1.4.1] - 2026-12-18
 
 ### Fixes

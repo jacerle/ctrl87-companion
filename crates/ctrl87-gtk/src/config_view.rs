@@ -14,7 +14,7 @@ use gtk4::glib;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
-use crate::logic::{ConfigControlsState, ConfigViewState};
+use crate::logic::{ConfigControlsState, ConfigViewState, DEEP_SLEEP_SUBTITLE, DISPLAY_LABELS_SUBTITLE};
 use crate::worker::{self, UiEvent};
 
 const TIMEOUT_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -63,10 +63,7 @@ impl ConfigView {
         // --- Display group ---
         let display_labels_row = adw::SwitchRow::builder()
             .title("Show Key Labels on Display")
-            .subtitle(
-                "Show the key you press on the 16 × 12 dot-matrix display (saved to flash; turn off when typing \
-                 passwords)",
-            )
+            .subtitle(DISPLAY_LABELS_SUBTITLE)
             .sensitive(false)
             .build();
         let display_group = adw::PreferencesGroup::builder().title("Display").build();
@@ -75,10 +72,7 @@ impl ConfigView {
         // --- Power & Sleep group ---
         let deep_sleep_switch = adw::SwitchRow::builder()
             .title("Automatic Deep Sleep")
-            .subtitle(
-                "Enter deep sleep after being idle on battery (RAM-only on current firmware; resets to off after \
-                 reboot)",
-            )
+            .subtitle(DEEP_SLEEP_SUBTITLE)
             .sensitive(false)
             .build();
 
@@ -317,13 +311,21 @@ impl ConfigView {
 
         self.status_row.set_subtitle(&glib::markup_escape_text(&controls.status_subtitle));
         self.status_icon.set_icon_name(Some(controls.status_icon));
+        for cls in ["success", "warning", "error"] {
+            self.status_icon.remove_css_class(cls);
+        }
+        if let Some(cls) = controls.status_css_class {
+            self.status_icon.add_css_class(cls);
+        }
         self.refresh_btn.set_sensitive(controls.refresh_sensitive);
 
+        self.display_labels_row.set_subtitle(controls.display_labels_subtitle);
         self.display_labels_row.set_sensitive(controls.display_labels_sensitive);
         if self.display_labels_row.is_active() != controls.display_labels_active {
             self.display_labels_row.set_active(controls.display_labels_active);
         }
 
+        self.deep_sleep_switch.set_subtitle(controls.deep_sleep_subtitle);
         self.deep_sleep_switch.set_sensitive(controls.deep_sleep_switch_sensitive);
         if self.deep_sleep_switch.is_active() != controls.deep_sleep_switch_active {
             self.deep_sleep_switch.set_active(controls.deep_sleep_switch_active);

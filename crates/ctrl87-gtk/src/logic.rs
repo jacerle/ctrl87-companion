@@ -73,6 +73,16 @@ impl ConfigViewState {
     }
 }
 
+/// Default subtitle for the "Show Key Labels on Display" switch row.
+pub const DISPLAY_LABELS_SUBTITLE: &str = "Show the key you press on the 16 × 12 dot-matrix display (saved to flash; \
+     turn off when typing passwords)";
+/// Default subtitle for the "Automatic Deep Sleep" switch row.
+pub const DEEP_SLEEP_SUBTITLE: &str = "Enter deep sleep after being idle on battery (RAM-only on current firmware; \
+     resets to off after reboot)";
+/// Subtitle shown on a live configuration row when the connected firmware does not report that setting.
+pub const UNSUPPORTED_FIRMWARE_SUBTITLE: &str =
+    "Not supported by the installed firmware (update Ctrl87 firmware to enable)";
+
 /// Pure UI presentation for every control on the Configuration page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
@@ -81,16 +91,22 @@ pub struct ConfigControlsState {
     pub status_subtitle: String,
     /// Symbolic icon name for the status row prefix.
     pub status_icon: &'static str,
+    /// Optional libadwaita semantic CSS class (`"success"` or `"warning"`) for the status row icon.
+    pub status_css_class: Option<&'static str>,
     /// Whether the Refresh button is sensitive.
     pub refresh_sensitive: bool,
     /// Whether the "Show Key Labels on Display" switch is sensitive.
     pub display_labels_sensitive: bool,
     /// Active state of the "Show Key Labels on Display" switch.
     pub display_labels_active: bool,
+    /// Subtitle shown on the "Show Key Labels on Display" switch row.
+    pub display_labels_subtitle: &'static str,
     /// Whether the "Automatic Deep Sleep" switch is sensitive.
     pub deep_sleep_switch_sensitive: bool,
     /// Active state of the "Automatic Deep Sleep" switch.
     pub deep_sleep_switch_active: bool,
+    /// Subtitle shown on the "Automatic Deep Sleep" switch row.
+    pub deep_sleep_subtitle: &'static str,
     /// Whether the "Idle Timeout (seconds)" spin row is sensitive.
     pub deep_sleep_timeout_sensitive: bool,
     /// Value shown in the "Idle Timeout (seconds)" spin row.
@@ -107,36 +123,43 @@ impl ConfigControlsState {
             ConfigViewState::Unavailable { reason } => Self {
                 status_subtitle: reason.clone(),
                 status_icon: "dialog-warning-symbolic",
+                status_css_class: Some("warning"),
                 refresh_sensitive: !global_busy,
                 display_labels_sensitive: false,
                 display_labels_active: false,
+                display_labels_subtitle: DISPLAY_LABELS_SUBTITLE,
                 deep_sleep_switch_sensitive: false,
                 deep_sleep_switch_active: false,
+                deep_sleep_subtitle: DEEP_SLEEP_SUBTITLE,
                 deep_sleep_timeout_sensitive: false,
                 deep_sleep_timeout_secs: clamped_last,
             },
             ConfigViewState::Loading => Self {
                 status_subtitle: String::from("Reading settings from keyboard…"),
                 status_icon: "input-keyboard-symbolic",
+                status_css_class: None,
                 refresh_sensitive: false,
                 display_labels_sensitive: false,
                 display_labels_active: false,
+                display_labels_subtitle: DISPLAY_LABELS_SUBTITLE,
                 deep_sleep_switch_sensitive: false,
                 deep_sleep_switch_active: false,
+                deep_sleep_subtitle: DEEP_SLEEP_SUBTITLE,
                 deep_sleep_timeout_sensitive: false,
                 deep_sleep_timeout_secs: clamped_last,
             },
             ConfigViewState::Ready { config, applying } => {
                 let editable = !*applying && !global_busy;
                 let any_known = config.display_key_labels.is_some() || config.deep_sleep.is_some();
-                let (status_subtitle, status_icon) = if *applying {
-                    (String::from("Applying setting to keyboard…"), "input-keyboard-symbolic")
+                let (status_subtitle, status_icon, status_css_class) = if *applying {
+                    (String::from("Applying setting to keyboard…"), "input-keyboard-symbolic", None)
                 } else if any_known {
-                    (String::from("Connected — live settings loaded"), "emblem-ok-symbolic")
+                    (String::from("Connected — live settings loaded"), "object-select-symbolic", Some("success"))
                 } else {
                     (
                         String::from("Connected — firmware did not report configurable settings"),
                         "dialog-warning-symbolic",
+                        Some("warning"),
                     )
                 };
                 let deep_sleep_active = matches!(config.deep_sleep, Some(DeepSleep::AfterSeconds(_)));
@@ -144,14 +167,24 @@ impl ConfigControlsState {
                     Some(DeepSleep::AfterSeconds(secs)) => secs.clamp(DEEP_SLEEP_MIN_SECS, DEEP_SLEEP_MAX_SECS),
                     _ => clamped_last,
                 };
+                let display_labels_subtitle = if config.display_key_labels.is_some() {
+                    DISPLAY_LABELS_SUBTITLE
+                } else {
+                    UNSUPPORTED_FIRMWARE_SUBTITLE
+                };
+                let deep_sleep_subtitle =
+                    if config.deep_sleep.is_some() { DEEP_SLEEP_SUBTITLE } else { UNSUPPORTED_FIRMWARE_SUBTITLE };
                 Self {
                     status_subtitle,
                     status_icon,
+                    status_css_class,
                     refresh_sensitive: editable,
                     display_labels_sensitive: editable && config.display_key_labels.is_some(),
                     display_labels_active: config.display_key_labels.unwrap_or(false),
+                    display_labels_subtitle,
                     deep_sleep_switch_sensitive: editable && config.deep_sleep.is_some(),
                     deep_sleep_switch_active: deep_sleep_active,
+                    deep_sleep_subtitle,
                     deep_sleep_timeout_sensitive: editable && deep_sleep_active,
                     deep_sleep_timeout_secs,
                 }
@@ -210,7 +243,7 @@ impl DeviceStatusDisplay {
             },
             Ok(dev @ (DeviceState::Vendor { .. } | DeviceState::Ctrl87 { .. })) => Self {
                 subtitle: dev.to_string(),
-                icon_name: "emblem-ok-symbolic",
+                icon_name: "object-select-symbolic",
                 tone: DeviceStatusTone::Connected,
                 show_leave_loader: false,
             },
@@ -1328,6 +1361,7 @@ mod tests {
 
         let ctrl87 = DeviceStatusDisplay::from_detection(&Ok(DeviceState::Ctrl87 { version: Some("M4 0.14".into()) }));
         assert_eq!(ctrl87.tone, DeviceStatusTone::Connected);
+        assert_eq!(ctrl87.icon_name, "object-select-symbolic");
         assert!(!ctrl87.show_leave_loader);
         assert!(ctrl87.subtitle.contains("M4 0.14"));
 
@@ -1443,7 +1477,7 @@ mod tests {
         assert!(!sleep_off.deep_sleep_timeout_sensitive);
         assert_eq!(sleep_off.deep_sleep_timeout_secs, 420);
 
-        // Ready with missing options: only known option is enabled.
+        // Ready with missing options: only known option is enabled and unsupported option explains why.
         let partial = ConfigControlsState::from_state(
             &ConfigViewState::Ready {
                 config: KeyboardConfig { display_key_labels: Some(true), deep_sleep: None },
@@ -1452,8 +1486,25 @@ mod tests {
             600,
             false,
         );
+        assert_eq!(partial.status_icon, "object-select-symbolic");
+        assert_eq!(partial.status_css_class, Some("success"));
         assert!(partial.display_labels_sensitive);
+        assert_eq!(partial.display_labels_subtitle, DISPLAY_LABELS_SUBTITLE);
         assert!(!partial.deep_sleep_switch_sensitive);
+        assert_eq!(partial.deep_sleep_subtitle, UNSUPPORTED_FIRMWARE_SUBTITLE);
         assert!(!partial.deep_sleep_timeout_sensitive);
+
+        let missing_display = ConfigControlsState::from_state(
+            &ConfigViewState::Ready {
+                config: KeyboardConfig { display_key_labels: None, deep_sleep: Some(DeepSleep::Off) },
+                applying: false,
+            },
+            600,
+            false,
+        );
+        assert!(!missing_display.display_labels_sensitive);
+        assert_eq!(missing_display.display_labels_subtitle, UNSUPPORTED_FIRMWARE_SUBTITLE);
+        assert!(missing_display.deep_sleep_switch_sensitive);
+        assert_eq!(missing_display.deep_sleep_subtitle, DEEP_SLEEP_SUBTITLE);
     }
 }

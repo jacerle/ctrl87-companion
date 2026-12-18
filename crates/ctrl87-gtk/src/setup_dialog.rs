@@ -264,7 +264,7 @@ impl SetupWizard {
 
         // --- Step 4: Complete ---
         let done_status = adw::StatusPage::builder()
-            .icon_name("emblem-ok-symbolic")
+            .icon_name("object-select-symbolic")
             .title("Setup Complete")
             .description("Your Stock Backup, Asset Library, and keyboard flash are all set.")
             .build();

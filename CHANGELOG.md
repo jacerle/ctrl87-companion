@@ -3,6 +3,13 @@
 All notable user-facing changes to Ctrl87 Flasher are documented here.
 Each release section (`## [vX.Y.Z]`) is published automatically as the GitHub Release notes.
 
+## [v1.4.1] - 2026-12-18
+
+### Fixes
+
+- **Adwaita Connected Status Icon:** Replaced the removed `emblem-ok-symbolic` icon with `object-select-symbolic` (with libadwaita semantic status styling) across the Keyboard tab, Configuration tab, and Guided Setup completion view so connected keyboards show a clean checkmark instead of a missing-icon placeholder.
+- **Clearer Unsupported Firmware Feedback:** On the Configuration tab, settings not reported by the currently installed keyboard firmware now explain that a firmware update is needed to enable them instead of appearing greyed out without context.
+
 ## [v1.4.0] - 2026-12-17
 
 ### Highlights

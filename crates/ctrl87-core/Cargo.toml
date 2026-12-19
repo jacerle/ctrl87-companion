@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 crc32fast.workspace = true
 flate2.workspace = true
+futures-core = "0.3"
 gif.workspace = true
 hidapi = { version = "2.6.7", default-features = false, features = ["linux-native-basic-udev"] }
 image.workspace = true

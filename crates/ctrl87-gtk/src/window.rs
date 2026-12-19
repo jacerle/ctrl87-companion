@@ -1,4 +1,4 @@
-//! Main `AdwApplicationWindow` with Keyboard (plus Guided First-Time Setup), Flash, and Asset Manager views.
+//! Main `AdwApplicationWindow` with Configuration, Backup & Flash, and Asset Manager views.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -7,7 +7,6 @@ use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ctrl87_core::api::CancelToken;
-use ctrl87_core::config::DeepSleep;
 use ctrl87_core::device::DeviceState;
 use ctrl87_core::flashmap::FLASH_SIZE;
 use ctrl87_core::releases::Release;
@@ -19,30 +18,32 @@ use libadwaita::prelude::*;
 use crate::assets_view::{AssetManager, AssetManagerCallbacks};
 use crate::config_view::ConfigView;
 use crate::firmware_info_dialog::FirmwareInfoDialog;
-use crate::logic::{DeviceStatusDisplay, DeviceStatusTone};
+use crate::logic::{BannerAction, StatusBannerDisplay};
 use crate::per_key_dialog::PerKeyDialog;
-use crate::setup_dialog::SetupWizard;
-use crate::worker::{self, UiEvent, WriteOutcome, WriteTarget};
+use crate::worker::{self, UiEvent, WriteTarget};
+
+/// Settle delay after a USB connect event so Linux CDC-ACM and udev ACLs finish initializing.
+const HOTPLUG_CONNECT_SETTLE: Duration = Duration::from_millis(350);
+const HOTPLUG_DISCONNECT_SETTLE: Duration = Duration::from_millis(100);
 
 /// Shared UI state held on the GTK main thread.
 struct UiState {
     window: adw::ApplicationWindow,
-    stack: adw::ViewStack,
     toast_overlay: adw::ToastOverlay,
     tx: Sender<UiEvent>,
     busy: Cell<bool>,
     cancel: RefCell<Option<CancelToken>>,
+    hotplug_gen: Cell<u64>,
+    // Header & global status banner
+    refresh_btn: gtk4::Button,
+    status_banner: adw::Banner,
+    banner_action: Cell<BannerAction>,
     // Progress bar at bottom
     progress_revealer: gtk4::Revealer,
     progress_label: gtk4::Label,
     progress_bar: gtk4::ProgressBar,
     cancel_btn: gtk4::Button,
-    // Keyboard tab
-    udev_banner: adw::Banner,
-    status_row: adw::ActionRow,
-    status_icon: gtk4::Image,
-    leave_loader_btn: gtk4::Button,
-    // Flash tab
+    // Backup & Flash tab
     releases: RefCell<Vec<Release>>,
     release_model: gtk4::StringList,
     release_combo: adw::ComboRow,
@@ -53,9 +54,8 @@ struct UiState {
     active_per_key: RefCell<Option<Rc<PerKeyDialog>>>,
     // Configuration tab
     config_view: Rc<ConfigView>,
-    // Asset Manager tab & Guided Setup wizard
+    // Asset Manager tab
     asset_manager: RefCell<Option<Rc<AssetManager>>>,
-    active_wizard: RefCell<Option<Rc<SetupWizard>>>,
 }
 
 impl UiState {
@@ -66,6 +66,7 @@ impl UiState {
     fn set_busy(&self, busy: bool, initial_label: Option<&str>, cancel: Option<CancelToken>) {
         self.busy.set(busy);
         *self.cancel.borrow_mut() = cancel;
+        self.refresh_btn.set_sensitive(!busy);
         self.progress_revealer.set_reveal_child(busy);
         self.cancel_btn.set_visible(self.cancel.borrow().is_some());
         if let Some(label) = initial_label {
@@ -78,36 +79,28 @@ impl UiState {
         }
     }
 
-    fn set_guided_busy(&self, busy: bool) {
-        self.busy.set(busy);
-        self.config_view.set_global_busy(busy);
-        if let Some(mgr) = self.asset_manager.borrow().as_ref() {
-            mgr.sync_busy();
-        }
+    fn set_banner(&self, display: &StatusBannerDisplay) {
+        self.status_banner.set_title(&display.title);
+        self.status_banner.set_button_label((!display.button_label.is_empty()).then_some(display.button_label));
+        self.banner_action.set(display.action);
+        self.status_banner.set_revealed(display.revealed);
     }
 
-    fn set_device_status(&self, display: &DeviceStatusDisplay) {
-        self.status_row.set_subtitle(&glib::markup_escape_text(&display.subtitle));
-        self.status_icon.set_icon_name(Some(display.icon_name));
-        for cls in ["success", "warning", "error"] {
-            self.status_icon.remove_css_class(cls);
+    fn show_usb_permission_banner(&self) {
+        self.set_banner(&StatusBannerDisplay::usb_permission());
+    }
+
+    fn trigger_detect(&self) {
+        if self.busy.get() {
+            return;
         }
-        self.status_row.remove_css_class("status-disconnected");
-        match display.tone {
-            DeviceStatusTone::Checking => {}
-            DeviceStatusTone::Connected => self.status_icon.add_css_class("success"),
-            DeviceStatusTone::InLoader => self.status_icon.add_css_class("warning"),
-            DeviceStatusTone::Disconnected => {
-                self.status_icon.add_css_class("error");
-                self.status_row.add_css_class("status-disconnected");
-            }
-        }
-        self.leave_loader_btn.set_visible(display.show_leave_loader);
+        self.config_view.set_loading();
+        worker::spawn_detect(self.tx.clone());
     }
 
     fn show_error(&self, err: &Error) {
         if matches!(err, Error::UsbPermission(_)) {
-            self.udev_banner.set_revealed(true);
+            self.show_usb_permission_banner();
         }
         let dialog = adw::AlertDialog::builder()
             .heading("Operation Failed")
@@ -133,7 +126,12 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         .build();
 
     let stack = adw::ViewStack::new();
-    let switcher = adw::ViewSwitcher::builder().stack(&stack).policy(adw::ViewSwitcherPolicy::Wide).build();
+    let switcher = adw::ViewSwitcher::builder().policy(adw::ViewSwitcherPolicy::Wide).build();
+
+    let refresh_btn = gtk4::Button::builder()
+        .icon_name("view-refresh-symbolic")
+        .tooltip_text("Refresh keyboard connection and settings")
+        .build();
 
     let info_menu = gio::Menu::new();
     info_menu.append(Some("Firmware & Diagnostics…"), Some("win.firmware-info"));
@@ -146,49 +144,24 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
 
     let header = adw::HeaderBar::builder().title_widget(&switcher).build();
     header.pack_end(&info_btn);
+    header.pack_end(&refresh_btn);
 
-    // --- Keyboard page ---
-    let udev_banner = adw::Banner::builder()
-        .title("USB permission denied — install the udev rules to access the CTRL87 without sudo.")
-        .button_label("Copy Install Command")
-        .revealed(false)
-        .build();
+    let status_banner = adw::Banner::builder().revealed(false).build();
 
-    let status_icon = gtk4::Image::builder().icon_name("input-keyboard-symbolic").valign(gtk4::Align::Center).build();
-    let leave_loader_btn =
-        gtk4::Button::builder().label("Leave Loader").valign(gtk4::Align::Center).visible(false).build();
-    let refresh_btn = gtk4::Button::builder()
-        .icon_name("view-refresh-symbolic")
-        .tooltip_text("Refresh keyboard connection")
-        .css_classes(["flat"])
-        .valign(gtk4::Align::Center)
-        .build();
-    let status_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    status_actions.append(&leave_loader_btn);
-    status_actions.append(&refresh_btn);
-    let status_row = adw::ActionRow::builder().title("Connected Device").subtitle("Checking…").build();
-    status_row.add_prefix(&status_icon);
-    status_row.add_suffix(&status_actions);
+    let toast_overlay = adw::ToastOverlay::new();
 
-    let conn_group = adw::PreferencesGroup::builder().title("Keyboard").build();
-    conn_group.add(&status_row);
+    // --- Configuration page (default landing page) ---
+    let toast_overlay_cfg = toast_overlay.clone();
+    let config_view =
+        ConfigView::new(&window, tx.clone(), Rc::new(move |msg| toast_overlay_cfg.add_toast(adw::Toast::new(msg))));
+    stack.add_titled_with_icon(
+        &config_view.root,
+        Some("configuration"),
+        "Configuration",
+        "preferences-system-symbolic",
+    );
 
-    let guided_setup_btn = gtk4::Button::builder()
-        .label("Start Guided Setup…")
-        .css_classes(["suggested-action"])
-        .valign(gtk4::Align::Center)
-        .build();
-    let guided_setup_row = adw::ActionRow::builder()
-        .title("Guided First-Time Setup")
-        .subtitle(
-            "Step-by-step migration: save untouched Stock Backup, extract into a local Asset Library, \
-             and flash Ctrl87 RMK firmware with your Bank B Asset Partition",
-        )
-        .build();
-    guided_setup_row.add_suffix(&guided_setup_btn);
-    let setup_group = adw::PreferencesGroup::builder().title("First-Time Setup").build();
-    setup_group.add(&guided_setup_row);
-
+    // --- Backup & Flash page ---
     let backup_btn = gtk4::Button::builder().label("Save Backup…").valign(gtk4::Align::Center).build();
     let backup_row = adw::ActionRow::builder()
         .title("Full 1 MiB Flash Backup")
@@ -201,17 +174,6 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         .build();
     backup_group.add(&backup_row);
 
-    let keyboard_page = adw::PreferencesPage::new();
-    keyboard_page.add(&conn_group);
-    keyboard_page.add(&setup_group);
-    keyboard_page.add(&backup_group);
-
-    let keyboard_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    keyboard_box.append(&udev_banner);
-    keyboard_box.append(&keyboard_page);
-    stack.add_titled_with_icon(&keyboard_box, Some("keyboard"), "Keyboard", "input-keyboard-symbolic");
-
-    // --- Flash page ---
     let release_model = gtk4::StringList::new(&["Click 'Check Releases' to load"]);
     let release_combo = adw::ComboRow::builder().title("GitHub Release").model(&release_model).build();
     let check_releases_btn = gtk4::Button::builder().label("Check Releases").valign(gtk4::Align::Center).build();
@@ -267,22 +229,10 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     other_writes_group.add(&restore_row);
 
     let flash_page = adw::PreferencesPage::new();
+    flash_page.add(&backup_group);
     flash_page.add(&bank_a_group);
     flash_page.add(&other_writes_group);
-    stack.add_titled_with_icon(&flash_page, Some("flash"), "Flash", "system-software-install-symbolic");
-
-    let toast_overlay = adw::ToastOverlay::new();
-
-    // --- Configuration page ---
-    let toast_overlay_cfg = toast_overlay.clone();
-    let config_view =
-        ConfigView::new(&window, tx.clone(), Rc::new(move |msg| toast_overlay_cfg.add_toast(adw::Toast::new(msg))));
-    stack.add_titled_with_icon(
-        &config_view.root,
-        Some("configuration"),
-        "Configuration",
-        "preferences-system-symbolic",
-    );
+    stack.add_titled_with_icon(&flash_page, Some("flash"), "Backup & Flash", "system-software-install-symbolic");
 
     // --- Bottom progress bar ---
     let progress_label = gtk4::Label::builder().halign(gtk4::Align::Start).hexpand(true).build();
@@ -306,6 +256,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
 
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
+    toolbar.add_top_bar(&status_banner);
     toolbar.set_content(Some(&stack));
     toolbar.add_bottom_bar(&progress_revealer);
 
@@ -314,19 +265,18 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
 
     let state = Rc::new(UiState {
         window: window.clone(),
-        stack: stack.clone(),
         toast_overlay,
         tx,
         busy: Cell::new(false),
         cancel: RefCell::new(None),
+        hotplug_gen: Cell::new(0),
+        refresh_btn: refresh_btn.clone(),
+        status_banner: status_banner.clone(),
+        banner_action: Cell::new(BannerAction::None),
         progress_revealer,
         progress_label,
         progress_bar,
         cancel_btn: cancel_btn.clone(),
-        udev_banner: udev_banner.clone(),
-        status_row,
-        status_icon,
-        leave_loader_btn: leave_loader_btn.clone(),
         releases: RefCell::new(Vec::new()),
         release_model,
         release_combo,
@@ -336,7 +286,6 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         active_per_key: RefCell::new(None),
         config_view,
         asset_manager: RefCell::new(None),
-        active_wizard: RefCell::new(None),
     });
 
     // --- Standalone Asset Manager page ---
@@ -358,13 +307,21 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
     stack.add_titled_with_icon(&asset_mgr.root, Some("assets"), "Asset Manager", "image-x-generic-symbolic");
     *state.asset_manager.borrow_mut() = Some(asset_mgr);
 
+    // Select initial page and attach ViewSwitcher only after all pages are added so switcher buttons
+    // initialize cleanly on the first frame.
+    let initial_page = std::env::var("CTRL87_SCREENSHOT_PAGE")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| String::from("configuration"));
+    stack.set_visible_child_name(&initial_page);
+    switcher.set_stack(Some(&stack));
+    GtkWindowExt::set_focus(&window, None::<&gtk4::Widget>);
+
     // --- Wire signals ---
     connect_signals(
         &state,
         &refresh_btn,
-        &udev_banner,
-        &guided_setup_btn,
-        &leave_loader_btn,
+        &status_banner,
         &backup_btn,
         &check_releases_btn,
         &flash_release_btn,
@@ -383,14 +340,9 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
         glib::ControlFlow::Continue
     });
 
-    if let Ok(page) = std::env::var("CTRL87_SCREENSHOT_PAGE")
-        && !page.is_empty()
-    {
-        stack.set_visible_child_name(&page);
-    }
-
-    // Initial device detection on startup.
+    // Initial device detection and OS USB hotplug watcher on startup.
     worker::spawn_detect(state.tx.clone());
+    worker::spawn_hotplug_watcher(state.tx.clone());
 
     window
 }
@@ -399,9 +351,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
 fn connect_signals(
     state: &Rc<UiState>,
     refresh_btn: &gtk4::Button,
-    udev_banner: &adw::Banner,
-    guided_setup_btn: &gtk4::Button,
-    leave_loader_btn: &gtk4::Button,
+    status_banner: &adw::Banner,
     backup_btn: &gtk4::Button,
     check_releases_btn: &gtk4::Button,
     flash_release_btn: &gtk4::Button,
@@ -412,16 +362,23 @@ fn connect_signals(
 ) {
     let st = Rc::clone(state);
     refresh_btn.connect_clicked(move |_| {
-        st.set_device_status(&DeviceStatusDisplay::checking());
-        st.config_view.set_loading();
-        worker::spawn_detect(st.tx.clone());
+        st.trigger_detect();
     });
 
     let st = Rc::clone(state);
-    state.config_view.connect_refresh(move || {
-        st.set_device_status(&DeviceStatusDisplay::checking());
-        st.config_view.set_loading();
-        worker::spawn_detect(st.tx.clone());
+    status_banner.connect_button_clicked(move |_| match st.banner_action.get() {
+        BannerAction::None => {}
+        BannerAction::Retry => st.trigger_detect(),
+        BannerAction::LeaveLoader => {
+            if !st.busy.get() {
+                st.set_busy(true, Some("Leaving ROM loader…"), None);
+                worker::spawn_leave_loader(st.tx.clone());
+            }
+        }
+        BannerAction::CopyUdevCommand => {
+            st.window.clipboard().set_text(&udev::install_command());
+            st.toast("Copied udev install command to clipboard");
+        }
     });
 
     // Window actions for the top-right Information menu (Issue #9)
@@ -472,55 +429,11 @@ fn connect_signals(
     });
 
     let st = Rc::clone(state);
-    udev_banner.connect_button_clicked(move |_| {
-        st.window.clipboard().set_text(&udev::install_command());
-        st.toast("Copied udev install command to clipboard");
-    });
-
-    let st = Rc::clone(state);
-    guided_setup_btn.connect_clicked(move |_| {
-        if st.busy.get() || st.active_wizard.borrow().is_some() {
-            return;
-        }
-        let initial_releases = st.releases.borrow().clone();
-        let st_open = Rc::clone(&st);
-        let st_busy = Rc::clone(&st);
-        let wiz = SetupWizard::new(
-            &st.window,
-            st.tx.clone(),
-            initial_releases,
-            Rc::new(move |dir| {
-                st_open.stack.set_visible_child_name("assets");
-                if let Some(mgr) = st_open.asset_manager.borrow().as_ref() {
-                    mgr.load_library(dir);
-                }
-            }),
-            Rc::new(move |busy| {
-                st_busy.set_guided_busy(busy);
-            }),
-        );
-        let st_close = Rc::clone(&st);
-        wiz.connect_closed(move || {
-            *st_close.active_wizard.borrow_mut() = None;
-        });
-        *st.active_wizard.borrow_mut() = Some(wiz);
-    });
-
-    let st = Rc::clone(state);
     cancel_btn.connect_clicked(move |_| {
         if let Some(tok) = st.cancel.borrow().as_ref() {
             tok.cancel();
             st.progress_label.set_label("Cancelling at next safe point…");
         }
-    });
-
-    let st = Rc::clone(state);
-    leave_loader_btn.connect_clicked(move |_| {
-        if st.busy.get() {
-            return;
-        }
-        st.set_busy(true, Some("Leaving ROM loader…"), None);
-        worker::spawn_leave_loader(st.tx.clone());
     });
 
     let st = Rc::clone(state);
@@ -672,21 +585,24 @@ fn pick_backup_and_write(state: &Rc<UiState>, target: WriteTarget) {
 #[allow(clippy::too_many_lines)]
 fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
     match ev {
-        UiEvent::Detected(res) => {
-            match &res {
-                Ok(dev) => {
-                    state.udev_banner.set_revealed(false);
-                    *state.last_device_state.borrow_mut() = Some(dev.clone());
-                }
-                Err(Error::UsbPermission(_)) => {
-                    state.udev_banner.set_revealed(true);
-                    *state.last_device_state.borrow_mut() = None;
-                }
-                Err(_) => {
-                    *state.last_device_state.borrow_mut() = None;
-                }
+        UiEvent::Hotplug(connected) => {
+            if state.busy.get() {
+                return;
             }
-            state.set_device_status(&DeviceStatusDisplay::from_detection(&res));
+            let generation = state.hotplug_gen.get().wrapping_add(1);
+            state.hotplug_gen.set(generation);
+            let delay = if connected { HOTPLUG_CONNECT_SETTLE } else { HOTPLUG_DISCONNECT_SETTLE };
+            let st = Rc::clone(state);
+            glib::timeout_add_local_once(delay, move || {
+                if st.hotplug_gen.get() != generation || st.busy.get() {
+                    return;
+                }
+                worker::spawn_detect(st.tx.clone());
+            });
+        }
+        UiEvent::Detected(res) => {
+            *state.last_device_state.borrow_mut() = res.as_ref().ok().cloned();
+            state.set_banner(&StatusBannerDisplay::from_detection(&res));
             state.config_view.on_detection(&res);
             if matches!(res, Ok(DeviceState::Ctrl87 { .. })) {
                 worker::spawn_read_config(state.tx.clone());
@@ -694,13 +610,13 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
         }
         UiEvent::ConfigLoaded(res) => {
             if let Err(Error::UsbPermission(_)) = &res {
-                state.udev_banner.set_revealed(true);
+                state.show_usb_permission_banner();
             }
             state.config_view.on_config_loaded(res);
         }
         UiEvent::FirmwareInfoLoaded(res) => {
             if let Err(Error::UsbPermission(_)) = &res {
-                state.udev_banner.set_revealed(true);
+                state.show_usb_permission_banner();
             }
             if let Some(dlg) = state.active_fw_info.borrow().as_ref() {
                 dlg.on_info_loaded(&res);
@@ -708,65 +624,55 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
         }
         UiEvent::DisplayLabelsSaved(res) => {
             if let Err(Error::UsbPermission(_)) = &res {
-                state.udev_banner.set_revealed(true);
+                state.show_usb_permission_banner();
             }
-            match state.config_view.on_display_labels_saved(res) {
-                Ok(enabled) => {
-                    let label = if enabled { "enabled" } else { "disabled" };
-                    state.toast(&format!("Display key labels {label}"));
-                }
-                Err(e) => state.toast(&format!("Failed to update display key labels: {e}")),
+            if let Err(e) = state.config_view.on_display_labels_saved(res) {
+                state.toast(&format!("Failed to update display key labels: {e}"));
             }
         }
         UiEvent::DisplaySaved(res) => {
             if let Err(Error::UsbPermission(_)) = &res {
-                state.udev_banner.set_revealed(true);
+                state.show_usb_permission_banner();
             }
-            match state.config_view.on_display_saved(res) {
-                Ok(_) => state.toast("Updated display setting"),
-                Err(e) => state.toast(&format!("Failed to update display setting: {e}")),
+            if let Err(e) = state.config_view.on_display_saved(res) {
+                state.toast(&format!("Failed to update display setting: {e}"));
             }
         }
         UiEvent::LogoSaved(res) => {
             if let Err(Error::UsbPermission(_)) = &res {
-                state.udev_banner.set_revealed(true);
+                state.show_usb_permission_banner();
             }
-            match state.config_view.on_logo_saved(res) {
-                Ok(_) => state.toast("Updated Esc logo LED setting"),
-                Err(e) => state.toast(&format!("Failed to update Esc logo LEDs: {e}")),
+            if let Err(e) = state.config_view.on_logo_saved(res) {
+                state.toast(&format!("Failed to update Esc logo LEDs: {e}"));
             }
         }
         UiEvent::DeepSleepSaved(res) => {
             if let Err(Error::UsbPermission(_)) = &res {
-                state.udev_banner.set_revealed(true);
+                state.show_usb_permission_banner();
             }
-            match state.config_view.on_deep_sleep_saved(res) {
-                Ok(DeepSleep::Off) => state.toast("Automatic deep sleep disabled"),
-                Ok(DeepSleep::AfterSeconds(secs)) => state.toast(&format!("Automatic deep sleep set to {secs} s")),
-                Err(e) => state.toast(&format!("Failed to update deep sleep: {e}")),
+            if let Err(e) = state.config_view.on_deep_sleep_saved(res) {
+                state.toast(&format!("Failed to update deep sleep: {e}"));
             }
         }
         UiEvent::SlowSleepSaved(res) => {
             if let Err(Error::UsbPermission(_)) = &res {
-                state.udev_banner.set_revealed(true);
+                state.show_usb_permission_banner();
             }
-            match state.config_view.on_slow_sleep_saved(res) {
-                Ok(mode) => state.toast(&format!("Idle clock scaling set to {}", mode.label())),
-                Err(e) => state.toast(&format!("Failed to update idle clock scaling: {e}")),
+            if let Err(e) = state.config_view.on_slow_sleep_saved(res) {
+                state.toast(&format!("Failed to update idle clock scaling: {e}"));
             }
         }
         UiEvent::LightingIdleSaved(res) => {
             if let Err(Error::UsbPermission(_)) = &res {
-                state.udev_banner.set_revealed(true);
+                state.show_usb_permission_banner();
             }
-            match state.config_view.on_lighting_idle_saved(res) {
-                Ok(_) => state.toast("Updated lighting idle settings"),
-                Err(e) => state.toast(&format!("Failed to update lighting idle settings: {e}")),
+            if let Err(e) = state.config_view.on_lighting_idle_saved(res) {
+                state.toast(&format!("Failed to update lighting idle settings: {e}"));
             }
         }
         UiEvent::BatteryLoaded(res) => {
             if let Err(Error::UsbPermission(_)) = &res {
-                state.udev_banner.set_revealed(true);
+                state.show_usb_permission_banner();
             }
             if let Err(e) = state.config_view.on_battery_loaded(res) {
                 state.toast(&format!("Failed to refresh battery: {e}"));
@@ -774,16 +680,15 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
         }
         UiEvent::WirelessSaved(res) => {
             if let Err(Error::UsbPermission(_)) = &res {
-                state.udev_banner.set_revealed(true);
+                state.show_usb_permission_banner();
             }
-            match state.config_view.on_wireless_saved(res) {
-                Ok(_) => state.toast("Switched active wireless output"),
-                Err(e) => state.toast(&format!("Failed to switch output: {e}")),
+            if let Err(e) = state.config_view.on_wireless_saved(res) {
+                state.toast(&format!("Failed to switch output: {e}"));
             }
         }
         UiEvent::WirelessPairDone(res) => {
             if let Err(Error::UsbPermission(_)) = &res {
-                state.udev_banner.set_revealed(true);
+                state.show_usb_permission_banner();
             }
             match state.config_view.on_wireless_pair_done(res) {
                 Ok(msg) => state.toast(&msg),
@@ -792,7 +697,7 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
         }
         UiEvent::CrashLogUpdated(res) => {
             if let Err(Error::UsbPermission(_)) = &res {
-                state.udev_banner.set_revealed(true);
+                state.show_usb_permission_banner();
             }
             match state.config_view.on_crash_log_updated(res) {
                 Ok(_) => state.toast("Cleared keyboard crash log"),
@@ -801,7 +706,7 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
         }
         UiEvent::KeymapResetDone(res) => {
             if let Err(Error::UsbPermission(_)) = &res {
-                state.udev_banner.set_revealed(true);
+                state.show_usb_permission_banner();
             }
             match state.config_view.on_keymap_reset_done(res) {
                 Ok(()) => state.toast("Keymap & Vial settings reset — keyboard is rebooting"),
@@ -819,18 +724,12 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
             }
         }
         UiEvent::Status(msg) => {
-            if let Some(wiz) = state.active_wizard.borrow().as_ref() {
-                wiz.on_status(&msg);
-            }
             if state.busy.get() {
                 state.progress_label.set_label(&msg);
                 state.progress_bar.pulse();
             }
         }
         UiEvent::Progress(msg, frac) => {
-            if let Some(wiz) = state.active_wizard.borrow().as_ref() {
-                wiz.on_progress(&msg, frac);
-            }
             if state.busy.get() {
                 state.progress_label.set_label(&msg);
                 state.progress_bar.set_fraction(frac.clamp(0.0, 1.0));
@@ -863,7 +762,7 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
             state.show_error(&e);
         }
         UiEvent::ReleasesLoaded(Ok(rels)) => {
-            if state.busy.get() && state.active_wizard.borrow().is_none() {
+            if state.busy.get() {
                 state.set_busy(false, None, None);
             }
             let labels: Vec<String> = if rels.is_empty() {
@@ -879,65 +778,13 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
             let items: Vec<&str> = labels.iter().map(String::as_str).collect();
             state.release_model.splice(0, state.release_model.n_items(), &items);
             state.flash_release_btn.set_sensitive(!rels.is_empty());
-            if let Some(wiz) = state.active_wizard.borrow().as_ref() {
-                wiz.set_releases(rels.clone());
-            }
             *state.releases.borrow_mut() = rels;
             state.toast("Updated GitHub releases list");
         }
         UiEvent::ReleasesLoaded(Err(e)) => {
-            if let Some(wiz) = state.active_wizard.borrow().as_ref() {
-                wiz.on_releases_error(&e);
-            } else if state.busy.get() {
+            if state.busy.get() {
                 state.set_busy(false, None, None);
                 state.show_error(&e);
-            }
-        }
-        UiEvent::GuidedBackupDone(res) => {
-            if let Err(Error::UsbPermission(_)) = &res {
-                state.udev_banner.set_revealed(true);
-            }
-            if let Some(wiz) = state.active_wizard.borrow().as_ref() {
-                wiz.on_backup_done(res);
-            } else {
-                state.set_busy(false, None, None);
-                if let Err(e) = res {
-                    state.show_error(&e);
-                }
-            }
-        }
-        UiEvent::GuidedFileExtractDone(res) => {
-            if let Some(wiz) = state.active_wizard.borrow().as_ref() {
-                wiz.on_file_extract_done(res);
-            } else {
-                state.set_busy(false, None, None);
-                if let Err(e) = res {
-                    state.show_error(&e);
-                }
-            }
-        }
-        UiEvent::GuidedCustomInitDone(res) => {
-            if let Some(wiz) = state.active_wizard.borrow().as_ref() {
-                wiz.on_custom_init_done(res);
-            } else {
-                state.set_busy(false, None, None);
-                if let Err(e) = res {
-                    state.show_error(&e);
-                }
-            }
-        }
-        UiEvent::GuidedFlashDone(res) => {
-            if let Err(Error::UsbPermission(_)) = &res {
-                state.udev_banner.set_revealed(true);
-            }
-            if let Some(wiz) = state.active_wizard.borrow().as_ref() {
-                wiz.on_flash_done(res);
-            } else {
-                state.set_busy(false, None, None);
-                match res {
-                    Ok(WriteOutcome::Completed(msg) | WriteOutcome::Cancelled(msg)) => state.toast(&msg),
-                    Err(e) => state.show_error(&e),
-                }
             }
         }
     }

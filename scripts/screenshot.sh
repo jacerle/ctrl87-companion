@@ -3,8 +3,8 @@ set -euo pipefail
 
 # Render Ctrl87 Flasher offscreen in light and dark mode and validate GTK CSS.
 # Usage:
-#   ./scripts/screenshot.sh                       # capture CTRL87_SCREENSHOT_PAGE or keyboard
-#   ./scripts/screenshot.sh --all [output_dir]    # capture keyboard, flash, configuration, assets
+#   ./scripts/screenshot.sh                       # capture CTRL87_SCREENSHOT_PAGE or configuration
+#   ./scripts/screenshot.sh --all [output_dir]    # capture configuration, flash, assets
 #   ./scripts/screenshot.sh <page> [output_dir]   # capture one named page
 #   ./scripts/screenshot.sh <output_dir>          # backwards-compatible output dir argument
 
@@ -14,15 +14,15 @@ PAGES=()
 
 case "${1:-}" in
     "")
-        PAGES=("${CTRL87_SCREENSHOT_PAGE:-keyboard}")
+        PAGES=("${CTRL87_SCREENSHOT_PAGE:-configuration}")
         ;;
     --all)
-        PAGES=(keyboard flash configuration assets)
+        PAGES=(configuration flash assets)
         if [[ -n "${2:-}" ]]; then
             OUT_DIR="$2"
         fi
         ;;
-    keyboard|flash|configuration|assets)
+    configuration|flash|assets)
         PAGES=("$1")
         if [[ -n "${2:-}" ]]; then
             OUT_DIR="$2"
@@ -30,7 +30,7 @@ case "${1:-}" in
         ;;
     *)
         OUT_DIR="$1"
-        PAGES=("${CTRL87_SCREENSHOT_PAGE:-keyboard}")
+        PAGES=("${CTRL87_SCREENSHOT_PAGE:-configuration}")
         ;;
 esac
 

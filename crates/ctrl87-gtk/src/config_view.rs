@@ -24,7 +24,18 @@ use crate::logic::{
 };
 use crate::worker::{self, UiEvent};
 
-const SPIN_DEBOUNCE: Duration = Duration::from_millis(400);
+const SPIN_DEBOUNCE: Duration = Duration::from_millis(250);
+const SPIN_COUNT: usize = 6;
+
+#[derive(Clone, Copy)]
+enum SpinKind {
+    DisplayLevel = 0,
+    LogoLevel = 1,
+    DeepSleepTimeout = 2,
+    LightingDimSecs = 3,
+    LightingDimPct = 4,
+    LightingOffSecs = 5,
+}
 
 /// Controller and widget handles for the **Configuration** tab.
 pub struct ConfigView {
@@ -35,17 +46,16 @@ pub struct ConfigView {
     on_toast: Rc<dyn Fn(&str)>,
     on_open_per_key: RefCell<Option<Rc<dyn Fn()>>>,
     state: RefCell<ConfigViewState>,
+    confirmed: RefCell<Option<KeyboardConfig>>,
+    pending_writes: Cell<u32>,
     remembered: Cell<ConfigRememberedValues>,
     slot_names: RefCell<Vec<String>>,
     last_slot_count: Cell<Option<u8>>,
     global_busy: Cell<bool>,
     updating_controls: Cell<bool>,
-    debounce_gen: Cell<u64>,
-
-    // Header
-    status_row: adw::ActionRow,
-    status_icon: gtk4::Image,
-    refresh_btn: gtk4::Button,
+    spin_gens: Cell<[u64; SPIN_COUNT]>,
+    spin_active: Cell<[bool; SPIN_COUNT]>,
+    pending_debounces: Cell<u32>,
 
     // Battery & Wireless (Issue #6)
     battery_row: adw::ActionRow,
@@ -112,25 +122,6 @@ impl ConfigView {
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn new(parent: &adw::ApplicationWindow, tx: Sender<UiEvent>, on_toast: Rc<dyn Fn(&str)>) -> Rc<Self> {
-        // --- Header group ---
-        let status_icon =
-            gtk4::Image::builder().icon_name("input-keyboard-symbolic").valign(gtk4::Align::Center).build();
-        let refresh_btn = gtk4::Button::builder()
-            .icon_name("view-refresh-symbolic")
-            .tooltip_text("Re-read settings from keyboard")
-            .css_classes(["flat"])
-            .valign(gtk4::Align::Center)
-            .build();
-        let status_row = adw::ActionRow::builder()
-            .title("Keyboard Configuration")
-            .subtitle("Reading settings from keyboard…")
-            .build();
-        status_row.add_prefix(&status_icon);
-        status_row.add_suffix(&refresh_btn);
-
-        let header_group = adw::PreferencesGroup::builder().title("Keyboard Configuration").build();
-        header_group.add(&status_row);
-
         // --- Battery & Wireless group (Issue #6) ---
         let battery_icon =
             gtk4::Image::builder().icon_name("battery-missing-symbolic").valign(gtk4::Align::Center).build();
@@ -203,16 +194,21 @@ impl ConfigView {
             .build();
         let display_speed_combo = adw::ComboRow::builder()
             .title("Animation Speed")
+            .subtitle("Global playback speed multiplier (ignored by typing-reactive animations)")
             .model(&gtk4::StringList::new(&SPEED_LABELS))
             .sensitive(false)
             .build();
         let display_rainbow_row = adw::SwitchRow::builder()
             .title("Rainbow Colour")
-            .subtitle("Cycle hues automatically across the display")
+            .subtitle("Cycle hues on Key Labels and monochrome animations (such as Blinking Eyes)")
             .sensitive(false)
             .build();
-        let display_colour_combo =
-            adw::ComboRow::builder().title("Colour").model(&preset_colour_model()).sensitive(false).build();
+        let display_colour_combo = adw::ComboRow::builder()
+            .title("Colour")
+            .subtitle("Fixed colour for Key Labels and monochrome animations when Rainbow Colour is off")
+            .model(&preset_colour_model())
+            .sensitive(false)
+            .build();
         let display_labels_row = adw::SwitchRow::builder()
             .title("Show Key Labels on Display")
             .subtitle(DISPLAY_LABELS_SUBTITLE)
@@ -401,7 +397,6 @@ impl ConfigView {
         maint_group.add(&keymap_reset_row);
 
         let root = adw::PreferencesPage::new();
-        root.add(&header_group);
         root.add(&wireless_group);
         root.add(&display_group);
         root.add(&logo_group);
@@ -416,15 +411,16 @@ impl ConfigView {
             on_toast,
             on_open_per_key: RefCell::new(None),
             state: RefCell::new(ConfigViewState::Loading),
+            confirmed: RefCell::new(None),
+            pending_writes: Cell::new(0),
             remembered: Cell::new(ConfigRememberedValues::default()),
             slot_names: RefCell::new(Vec::new()),
             last_slot_count: Cell::new(None),
             global_busy: Cell::new(false),
             updating_controls: Cell::new(false),
-            debounce_gen: Cell::new(0),
-            status_row,
-            status_icon,
-            refresh_btn,
+            spin_gens: Cell::new([0; SPIN_COUNT]),
+            spin_active: Cell::new([false; SPIN_COUNT]),
+            pending_debounces: Cell::new(0),
             battery_row,
             battery_icon,
             battery_refresh_btn,
@@ -464,11 +460,6 @@ impl ConfigView {
         view
     }
 
-    /// Connects a callback invoked when the user clicks the Refresh button.
-    pub fn connect_refresh(&self, f: impl Fn() + 'static) {
-        self.refresh_btn.connect_clicked(move |_| f());
-    }
-
     /// Connects a callback invoked when the user clicks **Per-Key Static Colours**.
     pub fn connect_open_per_key(&self, f: impl Fn() + 'static) {
         *self.on_open_per_key.borrow_mut() = Some(Rc::new(f));
@@ -483,7 +474,9 @@ impl ConfigView {
 
     /// Transitions the view into the `Loading` state while detection or config read runs.
     pub fn set_loading(&self) {
-        self.cancel_debounce();
+        self.cancel_all_debounces();
+        self.pending_writes.set(0);
+        *self.confirmed.borrow_mut() = None;
         *self.state.borrow_mut() = ConfigViewState::Loading;
         self.sync_ui();
     }
@@ -496,20 +489,25 @@ impl ConfigView {
 
     /// Updates the view state from a `device::detect()` result.
     pub fn on_detection(&self, result: &Result<DeviceState, Error>) {
-        self.cancel_debounce();
+        self.cancel_all_debounces();
+        self.pending_writes.set(0);
+        *self.confirmed.borrow_mut() = None;
         *self.state.borrow_mut() = ConfigViewState::from_detection(result);
         self.sync_ui();
     }
 
     /// Applies the result of `config::read_config()`.
     pub fn on_config_loaded(&self, result: Result<KeyboardConfig, Error>) {
-        self.cancel_debounce();
+        self.cancel_all_debounces();
+        self.pending_writes.set(0);
         match result {
             Ok(config) => {
                 self.update_remembered_from_config(&config);
+                *self.confirmed.borrow_mut() = Some(config.clone());
                 *self.state.borrow_mut() = ConfigViewState::Ready { config, applying: false };
             }
             Err(e) => {
+                *self.confirmed.borrow_mut() = None;
                 *self.state.borrow_mut() =
                     ConfigViewState::Unavailable { reason: format!("Failed to read keyboard configuration: {e}") };
             }
@@ -519,22 +517,20 @@ impl ConfigView {
 
     /// Applies the result of `config::set_display_key_labels()`.
     pub fn on_display_labels_saved(&self, result: Result<bool, Error>) -> Result<bool, Error> {
-        if let ConfigViewState::Ready { config, applying } = &mut *self.state.borrow_mut() {
+        self.finish_live_write(|config| {
             if let Ok(enabled) = &result {
                 config.display_key_labels = Some(*enabled);
                 if let Some(d) = &mut config.display {
                     d.key_labels = *enabled;
                 }
             }
-            *applying = false;
-        }
-        self.sync_ui();
+        });
         result
     }
 
     /// Applies the result of any `display` mutation.
     pub fn on_display_saved(&self, result: Result<DisplayConfig, Error>) -> Result<DisplayConfig, Error> {
-        if let ConfigViewState::Ready { config, applying } = &mut *self.state.borrow_mut() {
+        self.finish_live_write(|config| {
             if let Ok(d) = &result {
                 config.display = Some(*d);
                 config.display_key_labels = Some(d.key_labels);
@@ -544,15 +540,13 @@ impl ConfigView {
                     self.remembered.set(rem);
                 }
             }
-            *applying = false;
-        }
-        self.sync_ui();
+        });
         result
     }
 
     /// Applies the result of any `logo` mutation.
     pub fn on_logo_saved(&self, result: Result<LogoConfig, Error>) -> Result<LogoConfig, Error> {
-        if let ConfigViewState::Ready { config, applying } = &mut *self.state.borrow_mut() {
+        self.finish_live_write(|config| {
             if let Ok(l) = &result {
                 config.logo = Some(*l);
                 if let ZoneColour::Fixed(c) = l.colour {
@@ -561,15 +555,13 @@ impl ConfigView {
                     self.remembered.set(rem);
                 }
             }
-            *applying = false;
-        }
-        self.sync_ui();
+        });
         result
     }
 
     /// Applies the result of `config::set_deep_sleep()`.
     pub fn on_deep_sleep_saved(&self, result: Result<DeepSleep, Error>) -> Result<DeepSleep, Error> {
-        if let ConfigViewState::Ready { config, applying } = &mut *self.state.borrow_mut() {
+        self.finish_live_write(|config| {
             if let Ok(setting) = &result {
                 config.deep_sleep = Some(*setting);
                 if let DeepSleep::AfterSeconds(secs) = setting {
@@ -578,21 +570,17 @@ impl ConfigView {
                     self.remembered.set(rem);
                 }
             }
-            *applying = false;
-        }
-        self.sync_ui();
+        });
         result
     }
 
     /// Applies the result of `config::set_slow_sleep()`.
     pub fn on_slow_sleep_saved(&self, result: Result<SlowSleepMode, Error>) -> Result<SlowSleepMode, Error> {
-        if let ConfigViewState::Ready { config, applying } = &mut *self.state.borrow_mut() {
+        self.finish_live_write(|config| {
             if let Ok(mode) = &result {
                 config.slow_sleep = Some(*mode);
             }
-            *applying = false;
-        }
-        self.sync_ui();
+        });
         result
     }
 
@@ -601,7 +589,7 @@ impl ConfigView {
         &self,
         result: Result<LightingIdleConfig, Error>,
     ) -> Result<LightingIdleConfig, Error> {
-        if let ConfigViewState::Ready { config, applying } = &mut *self.state.borrow_mut() {
+        self.finish_live_write(|config| {
             if let Ok(idle) = &result {
                 config.lighting_idle = Some(*idle);
                 let mut rem = self.remembered.get();
@@ -613,18 +601,19 @@ impl ConfigView {
                 }
                 self.remembered.set(rem);
             }
-            *applying = false;
-        }
-        self.sync_ui();
+        });
         result
     }
 
     /// Applies the result of `config::read_battery()`.
     pub fn on_battery_loaded(&self, result: Result<BatteryStatus, Error>) -> Result<BatteryStatus, Error> {
-        if let ConfigViewState::Ready { config, .. } = &mut *self.state.borrow_mut()
-            && let Ok(bat) = &result
-        {
-            config.battery = Some(*bat);
+        if let Ok(bat) = &result {
+            if let Some(conf) = self.confirmed.borrow_mut().as_mut() {
+                conf.battery = Some(*bat);
+            }
+            if let ConfigViewState::Ready { config, .. } = &mut *self.state.borrow_mut() {
+                config.battery = Some(*bat);
+            }
         }
         self.sync_ui();
         result
@@ -632,13 +621,11 @@ impl ConfigView {
 
     /// Applies the result of `config::set_wireless_output()`.
     pub fn on_wireless_saved(&self, result: Result<WirelessStatus, Error>) -> Result<WirelessStatus, Error> {
-        if let ConfigViewState::Ready { config, applying } = &mut *self.state.borrow_mut() {
+        self.finish_live_write(|config| {
             if let Ok(wl) = &result {
                 config.wireless = Some(*wl);
             }
-            *applying = false;
-        }
-        self.sync_ui();
+        });
         result
     }
 
@@ -653,6 +640,11 @@ impl ConfigView {
 
     /// Applies the result of `clear_crash_log`.
     pub fn on_crash_log_updated(&self, result: Result<CrashLogStatus, Error>) -> Result<CrashLogStatus, Error> {
+        if let Ok(status) = &result
+            && let Some(conf) = self.confirmed.borrow_mut().as_mut()
+        {
+            conf.crash_log = Some(status.clone());
+        }
         if let ConfigViewState::Ready { config, applying } = &mut *self.state.borrow_mut() {
             if let Ok(status) = &result {
                 config.crash_log = Some(status.clone());
@@ -666,6 +658,9 @@ impl ConfigView {
     /// Applies the result of `reset_keymap`.
     pub fn on_keymap_reset_done(&self, result: Result<(), Error>) -> Result<(), Error> {
         if result.is_ok() {
+            self.cancel_all_debounces();
+            self.pending_writes.set(0);
+            *self.confirmed.borrow_mut() = None;
             *self.state.borrow_mut() = ConfigViewState::Loading;
         } else if let ConfigViewState::Ready { applying, .. } = &mut *self.state.borrow_mut() {
             *applying = false;
@@ -700,10 +695,17 @@ impl ConfigView {
         self.remembered.set(rem);
     }
 
-    fn cancel_debounce(&self) {
-        self.debounce_gen.set(self.debounce_gen.get().wrapping_add(1));
+    fn cancel_all_debounces(&self) {
+        let mut gens = self.spin_gens.get();
+        for g in &mut gens {
+            *g = g.wrapping_add(1);
+        }
+        self.spin_gens.set(gens);
+        self.spin_active.set([false; SPIN_COUNT]);
+        self.pending_debounces.set(0);
     }
 
+    /// Starts a blocking action (such as keymap reset or wireless pairing) that disables controls until completion.
     fn begin_apply(&self) -> bool {
         if self.updating_controls.get() || self.global_busy.get() {
             return false;
@@ -720,21 +722,87 @@ impl ConfigView {
             }
         };
         if started {
-            self.cancel_debounce();
+            self.cancel_all_debounces();
             self.sync_ui();
         }
         started
     }
 
-    fn schedule_debounced(self: &Rc<Self>, action: impl FnOnce(Rc<Self>) + 'static) {
-        let generation = self.debounce_gen.get().wrapping_add(1);
-        self.debounce_gen.set(generation);
+    /// Starts a non-blocking live setting write: updates local UI state optimistically without dimming controls.
+    fn begin_live_write(&self, sync: bool, optimistic: impl FnOnce(&mut KeyboardConfig)) -> bool {
+        if self.updating_controls.get() || self.global_busy.get() {
+            return false;
+        }
+        let started = {
+            let mut state = self.state.borrow_mut();
+            if let ConfigViewState::Ready { config, applying } = &mut *state
+                && !*applying
+            {
+                optimistic(config);
+                true
+            } else {
+                false
+            }
+        };
+        if started {
+            self.pending_writes.set(self.pending_writes.get().saturating_add(1));
+            if sync {
+                self.sync_ui();
+            }
+        }
+        started
+    }
+
+    /// Records the confirmed result of a live setting write and reconciles widgets once all queued edits settle.
+    fn finish_live_write(&self, update: impl FnOnce(&mut KeyboardConfig)) {
+        self.pending_writes.set(self.pending_writes.get().saturating_sub(1));
+        if let Some(conf) = self.confirmed.borrow_mut().as_mut() {
+            update(conf);
+        }
+        self.reconcile_if_idle();
+    }
+
+    fn reconcile_if_idle(&self) {
+        if self.pending_writes.get() != 0 || self.pending_debounces.get() != 0 {
+            return;
+        }
+        if let Some(conf) = self.confirmed.borrow().as_ref()
+            && let ConfigViewState::Ready { config, .. } = &mut *self.state.borrow_mut()
+        {
+            *config = conf.clone();
+        }
+        self.sync_ui();
+    }
+
+    fn schedule_debounced(self: &Rc<Self>, kind: SpinKind, action: impl FnOnce(Rc<Self>) + 'static) {
+        let idx = kind as usize;
+        let mut gens = self.spin_gens.get();
+        let generation = gens[idx].wrapping_add(1);
+        gens[idx] = generation;
+        self.spin_gens.set(gens);
+
+        let mut active = self.spin_active.get();
+        if !active[idx] {
+            active[idx] = true;
+            self.spin_active.set(active);
+            self.pending_debounces.set(self.pending_debounces.get().saturating_add(1));
+        }
+
         let this = Rc::clone(self);
         glib::timeout_add_local_once(SPIN_DEBOUNCE, move || {
-            if this.debounce_gen.get() != generation || this.global_busy.get() {
+            if this.spin_gens.get()[idx] != generation {
                 return;
             }
-            action(this);
+            let mut active = this.spin_active.get();
+            if active[idx] {
+                active[idx] = false;
+                this.spin_active.set(active);
+                this.pending_debounces.set(this.pending_debounces.get().saturating_sub(1));
+            }
+            if !this.global_busy.get() {
+                action(Rc::clone(&this));
+            }
+            this.reconcile_if_idle();
         });
     }
 
@@ -844,7 +912,13 @@ impl ConfigView {
                 &*this.state.borrow(),
                 ConfigViewState::Ready { config: KeyboardConfig { wireless: Some(wl), .. }, .. } if wl.output == target
             );
-            if !same && this.begin_apply() {
+            if !same
+                && this.begin_live_write(false, |cfg| {
+                    if let Some(wl) = &mut cfg.wireless {
+                        wl.output = target;
+                    }
+                })
+            {
                 worker::spawn_set_wireless_output(this.tx.clone(), target);
             }
         });
@@ -907,7 +981,13 @@ impl ConfigView {
                 &*this.state.borrow(),
                 ConfigViewState::Ready { config: KeyboardConfig { display: Some(d), .. }, .. } if d.on == on
             );
-            if !same && this.begin_apply() {
+            if !same
+                && this.begin_live_write(true, |cfg| {
+                    if let Some(d) = &mut cfg.display {
+                        d.on = on;
+                    }
+                })
+            {
                 worker::spawn_set_display_on(this.tx.clone(), on);
             }
         });
@@ -925,7 +1005,13 @@ impl ConfigView {
                 &*this.state.borrow(),
                 ConfigViewState::Ready { config: KeyboardConfig { display: Some(d), .. }, .. } if d.slot == slot
             );
-            if !same && this.begin_apply() {
+            if !same
+                && this.begin_live_write(false, |cfg| {
+                    if let Some(d) = &mut cfg.display {
+                        d.slot = slot;
+                    }
+                })
+            {
                 worker::spawn_set_display_slot(this.tx.clone(), slot);
             }
         });
@@ -938,12 +1024,18 @@ impl ConfigView {
             }
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let level = (spin.value().round() as u8).min(DISPLAY_MAX_LEVEL);
-            this.schedule_debounced(move |v| {
+            this.schedule_debounced(SpinKind::DisplayLevel, move |v| {
                 let same = matches!(
                     &*v.state.borrow(),
                     ConfigViewState::Ready { config: KeyboardConfig { display: Some(d), .. }, .. } if d.level == level
                 );
-                if !same && v.begin_apply() {
+                if !same
+                    && v.begin_live_write(false, |cfg| {
+                        if let Some(d) = &mut cfg.display {
+                            d.level = level;
+                        }
+                    })
+                {
                     worker::spawn_set_display_level(v.tx.clone(), level);
                 }
             });
@@ -960,7 +1052,13 @@ impl ConfigView {
                 &*this.state.borrow(),
                 ConfigViewState::Ready { config: KeyboardConfig { display: Some(d), .. }, .. } if d.speed == fw_speed
             );
-            if !same && this.begin_apply() {
+            if !same
+                && this.begin_live_write(false, |cfg| {
+                    if let Some(d) = &mut cfg.display {
+                        d.speed = fw_speed;
+                    }
+                })
+            {
                 worker::spawn_set_display_speed(this.tx.clone(), fw_speed);
             }
         });
@@ -980,7 +1078,13 @@ impl ConfigView {
                 &*this.state.borrow(),
                 ConfigViewState::Ready { config: KeyboardConfig { display: Some(d), .. }, .. } if d.colour == target
             );
-            if !same && this.begin_apply() {
+            if !same
+                && this.begin_live_write(true, |cfg| {
+                    if let Some(d) = &mut cfg.display {
+                        d.colour = target;
+                    }
+                })
+            {
                 worker::spawn_set_display_colour(this.tx.clone(), target);
             }
         });
@@ -1000,7 +1104,13 @@ impl ConfigView {
                 &*this.state.borrow(),
                 ConfigViewState::Ready { config: KeyboardConfig { display: Some(d), .. }, .. } if d.colour == target
             );
-            if !same && this.begin_apply() {
+            if !same
+                && this.begin_live_write(false, |cfg| {
+                    if let Some(d) = &mut cfg.display {
+                        d.colour = target;
+                    }
+                })
+            {
                 worker::spawn_set_display_colour(this.tx.clone(), target);
             }
         });
@@ -1016,7 +1126,14 @@ impl ConfigView {
                 &*this.state.borrow(),
                 ConfigViewState::Ready { config: KeyboardConfig { display_key_labels: Some(cur), .. }, .. } if *cur == enabled
             );
-            if !same && this.begin_apply() {
+            if !same
+                && this.begin_live_write(false, |cfg| {
+                    cfg.display_key_labels = Some(enabled);
+                    if let Some(d) = &mut cfg.display {
+                        d.key_labels = enabled;
+                    }
+                })
+            {
                 worker::spawn_set_display_labels(this.tx.clone(), enabled);
             }
         });
@@ -1032,7 +1149,13 @@ impl ConfigView {
                 &*this.state.borrow(),
                 ConfigViewState::Ready { config: KeyboardConfig { logo: Some(l), .. }, .. } if l.on == on
             );
-            if !same && this.begin_apply() {
+            if !same
+                && this.begin_live_write(true, |cfg| {
+                    if let Some(l) = &mut cfg.logo {
+                        l.on = on;
+                    }
+                })
+            {
                 worker::spawn_set_logo_on(this.tx.clone(), on);
             }
         });
@@ -1050,7 +1173,13 @@ impl ConfigView {
                 &*this.state.borrow(),
                 ConfigViewState::Ready { config: KeyboardConfig { logo: Some(l), .. }, .. } if l.mode == mode
             );
-            if !same && this.begin_apply() {
+            if !same
+                && this.begin_live_write(true, |cfg| {
+                    if let Some(l) = &mut cfg.logo {
+                        l.mode = mode;
+                    }
+                })
+            {
                 worker::spawn_set_logo_mode(this.tx.clone(), mode);
             }
         });
@@ -1063,12 +1192,18 @@ impl ConfigView {
             }
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let level = (spin.value().round() as u8).min(LOGO_MAX_LEVEL);
-            this.schedule_debounced(move |v| {
+            this.schedule_debounced(SpinKind::LogoLevel, move |v| {
                 let same = matches!(
                     &*v.state.borrow(),
                     ConfigViewState::Ready { config: KeyboardConfig { logo: Some(l), .. }, .. } if l.level == level
                 );
-                if !same && v.begin_apply() {
+                if !same
+                    && v.begin_live_write(false, |cfg| {
+                        if let Some(l) = &mut cfg.logo {
+                            l.level = level;
+                        }
+                    })
+                {
                     worker::spawn_set_logo_level(v.tx.clone(), level);
                 }
             });
@@ -1085,7 +1220,13 @@ impl ConfigView {
                 &*this.state.borrow(),
                 ConfigViewState::Ready { config: KeyboardConfig { logo: Some(l), .. }, .. } if l.speed == fw_speed
             );
-            if !same && this.begin_apply() {
+            if !same
+                && this.begin_live_write(false, |cfg| {
+                    if let Some(l) = &mut cfg.logo {
+                        l.speed = fw_speed;
+                    }
+                })
+            {
                 worker::spawn_set_logo_speed(this.tx.clone(), fw_speed);
             }
         });
@@ -1105,7 +1246,13 @@ impl ConfigView {
                 &*this.state.borrow(),
                 ConfigViewState::Ready { config: KeyboardConfig { logo: Some(l), .. }, .. } if l.colour == target
             );
-            if !same && this.begin_apply() {
+            if !same
+                && this.begin_live_write(true, |cfg| {
+                    if let Some(l) = &mut cfg.logo {
+                        l.colour = target;
+                    }
+                })
+            {
                 worker::spawn_set_logo_colour(this.tx.clone(), target);
             }
         });
@@ -1125,7 +1272,13 @@ impl ConfigView {
                 &*this.state.borrow(),
                 ConfigViewState::Ready { config: KeyboardConfig { logo: Some(l), .. }, .. } if l.colour == target
             );
-            if !same && this.begin_apply() {
+            if !same
+                && this.begin_live_write(false, |cfg| {
+                    if let Some(l) = &mut cfg.logo {
+                        l.colour = target;
+                    }
+                })
+            {
                 worker::spawn_set_logo_colour(this.tx.clone(), target);
             }
         });
@@ -1155,7 +1308,11 @@ impl ConfigView {
                 &*this.state.borrow(),
                 ConfigViewState::Ready { config: KeyboardConfig { deep_sleep: Some(cur), .. }, .. } if *cur == setting
             );
-            if !same && this.begin_apply() {
+            if !same
+                && this.begin_live_write(true, |cfg| {
+                    cfg.deep_sleep = Some(setting);
+                })
+            {
                 worker::spawn_set_deep_sleep(this.tx.clone(), setting);
             }
         });
@@ -1170,7 +1327,7 @@ impl ConfigView {
             let mut rem = this.remembered.get();
             rem.deep_sleep_secs = secs;
             this.remembered.set(rem);
-            this.schedule_debounced(move |v| {
+            this.schedule_debounced(SpinKind::DeepSleepTimeout, move |v| {
                 let should = matches!(
                     &*v.state.borrow(),
                     ConfigViewState::Ready {
@@ -1178,7 +1335,11 @@ impl ConfigView {
                         ..
                     } if *cur != secs
                 );
-                if should && v.begin_apply() {
+                if should
+                    && v.begin_live_write(false, |cfg| {
+                        cfg.deep_sleep = Some(DeepSleep::AfterSeconds(secs));
+                    })
+                {
                     worker::spawn_set_deep_sleep(v.tx.clone(), DeepSleep::AfterSeconds(secs));
                 }
             });
@@ -1195,7 +1356,11 @@ impl ConfigView {
             } else {
                 None
             };
-            if this.begin_apply() {
+            if this.begin_live_write(true, |cfg| {
+                if let Some(idle) = &mut cfg.lighting_idle {
+                    idle.dim_after_secs = target.unwrap_or(0);
+                }
+            }) {
                 worker::spawn_set_lighting_idle_dim(this.tx.clone(), target);
             }
         });
@@ -1210,7 +1375,7 @@ impl ConfigView {
             let mut rem = this.remembered.get();
             rem.dim_after_secs = secs;
             this.remembered.set(rem);
-            this.schedule_debounced(move |v| {
+            this.schedule_debounced(SpinKind::LightingDimSecs, move |v| {
                 let should = matches!(
                     &*v.state.borrow(),
                     ConfigViewState::Ready {
@@ -1218,7 +1383,13 @@ impl ConfigView {
                         ..
                     } if idle.dim_after_secs > 0 && idle.dim_after_secs != secs
                 );
-                if should && v.begin_apply() {
+                if should
+                    && v.begin_live_write(false, |cfg| {
+                        if let Some(idle) = &mut cfg.lighting_idle {
+                            idle.dim_after_secs = secs;
+                        }
+                    })
+                {
                     worker::spawn_set_lighting_idle_dim(v.tx.clone(), Some(secs));
                 }
             });
@@ -1231,7 +1402,7 @@ impl ConfigView {
             }
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let pct = (spin.value().round() as u8).clamp(IDLE_DIM_PCT_MIN, IDLE_DIM_PCT_MAX);
-            this.schedule_debounced(move |v| {
+            this.schedule_debounced(SpinKind::LightingDimPct, move |v| {
                 let should = matches!(
                     &*v.state.borrow(),
                     ConfigViewState::Ready {
@@ -1239,7 +1410,13 @@ impl ConfigView {
                         ..
                     } if idle.dim_percent != pct
                 );
-                if should && v.begin_apply() {
+                if should
+                    && v.begin_live_write(false, |cfg| {
+                        if let Some(idle) = &mut cfg.lighting_idle {
+                            idle.dim_percent = pct;
+                        }
+                    })
+                {
                     worker::spawn_set_lighting_idle_percent(v.tx.clone(), pct);
                 }
             });
@@ -1255,7 +1432,11 @@ impl ConfigView {
             } else {
                 None
             };
-            if this.begin_apply() {
+            if this.begin_live_write(true, |cfg| {
+                if let Some(idle) = &mut cfg.lighting_idle {
+                    idle.off_after_secs = target.unwrap_or(0);
+                }
+            }) {
                 worker::spawn_set_lighting_idle_off(this.tx.clone(), target);
             }
         });
@@ -1270,7 +1451,7 @@ impl ConfigView {
             let mut rem = this.remembered.get();
             rem.off_after_secs = secs;
             this.remembered.set(rem);
-            this.schedule_debounced(move |v| {
+            this.schedule_debounced(SpinKind::LightingOffSecs, move |v| {
                 let should = matches!(
                     &*v.state.borrow(),
                     ConfigViewState::Ready {
@@ -1278,7 +1459,13 @@ impl ConfigView {
                         ..
                     } if idle.off_after_secs > 0 && idle.off_after_secs != secs
                 );
-                if should && v.begin_apply() {
+                if should
+                    && v.begin_live_write(false, |cfg| {
+                        if let Some(idle) = &mut cfg.lighting_idle {
+                            idle.off_after_secs = secs;
+                        }
+                    })
+                {
                     worker::spawn_set_lighting_idle_off(v.tx.clone(), Some(secs));
                 }
             });
@@ -1297,7 +1484,11 @@ impl ConfigView {
                 &*this.state.borrow(),
                 ConfigViewState::Ready { config: KeyboardConfig { slow_sleep: Some(cur), .. }, .. } if *cur == mode
             );
-            if !same && this.begin_apply() {
+            if !same
+                && this.begin_live_write(false, |cfg| {
+                    cfg.slow_sleep = Some(mode);
+                })
+            {
                 worker::spawn_set_slow_sleep(this.tx.clone(), mode);
             }
         });
@@ -1357,19 +1548,9 @@ impl ConfigView {
     fn sync_ui(&self) {
         let controls =
             ConfigControlsState::from_state(&self.state.borrow(), self.remembered.get(), self.global_busy.get());
+        let spin_active = self.spin_active.get();
 
         self.updating_controls.set(true);
-
-        // Header
-        self.status_row.set_subtitle(&glib::markup_escape_text(&controls.status_subtitle));
-        self.status_icon.set_icon_name(Some(controls.status_icon));
-        for cls in ["success", "warning", "error"] {
-            self.status_icon.remove_css_class(cls);
-        }
-        if let Some(cls) = controls.status_css_class {
-            self.status_icon.add_css_class(cls);
-        }
-        self.refresh_btn.set_sensitive(controls.refresh_sensitive);
 
         // Battery & Wireless
         self.battery_icon.set_icon_name(Some(controls.battery.icon_name));
@@ -1398,7 +1579,9 @@ impl ConfigView {
             self.display_slot_combo.set_selected(slot_sel);
         }
         self.display_level_spin.set_sensitive(controls.display_details_sensitive);
-        if (self.display_level_spin.value() - f64::from(controls.display_level)).abs() > f64::EPSILON {
+        if !spin_active[SpinKind::DisplayLevel as usize]
+            && (self.display_level_spin.value() - f64::from(controls.display_level)).abs() > f64::EPSILON
+        {
             self.display_level_spin.set_value(f64::from(controls.display_level));
         }
         self.display_speed_combo.set_sensitive(controls.display_details_sensitive);
@@ -1430,7 +1613,9 @@ impl ConfigView {
             self.logo_mode_combo.set_selected(controls.logo_mode_index);
         }
         self.logo_level_spin.set_sensitive(controls.logo_mode_sensitive);
-        if (self.logo_level_spin.value() - f64::from(controls.logo_level)).abs() > f64::EPSILON {
+        if !spin_active[SpinKind::LogoLevel as usize]
+            && (self.logo_level_spin.value() - f64::from(controls.logo_level)).abs() > f64::EPSILON
+        {
             self.logo_level_spin.set_value(f64::from(controls.logo_level));
         }
         self.logo_speed_combo.set_sensitive(controls.logo_speed_sensitive);
@@ -1456,7 +1641,9 @@ impl ConfigView {
             self.deep_sleep_switch.set_active(controls.deep_sleep_switch_active);
         }
         self.deep_sleep_timeout_spin.set_sensitive(controls.deep_sleep_timeout_sensitive);
-        if (self.deep_sleep_timeout_spin.value() - f64::from(controls.deep_sleep_timeout_secs)).abs() > f64::EPSILON {
+        if !spin_active[SpinKind::DeepSleepTimeout as usize]
+            && (self.deep_sleep_timeout_spin.value() - f64::from(controls.deep_sleep_timeout_secs)).abs() > f64::EPSILON
+        {
             self.deep_sleep_timeout_spin.set_value(f64::from(controls.deep_sleep_timeout_secs));
         }
         self.lighting_dim_switch.set_subtitle(controls.lighting_dim_subtitle);
@@ -1465,11 +1652,15 @@ impl ConfigView {
             self.lighting_dim_switch.set_active(controls.lighting_dim_active);
         }
         self.lighting_dim_spin.set_sensitive(controls.lighting_dim_params_sensitive);
-        if (self.lighting_dim_spin.value() - f64::from(controls.lighting_dim_secs)).abs() > f64::EPSILON {
+        if !spin_active[SpinKind::LightingDimSecs as usize]
+            && (self.lighting_dim_spin.value() - f64::from(controls.lighting_dim_secs)).abs() > f64::EPSILON
+        {
             self.lighting_dim_spin.set_value(f64::from(controls.lighting_dim_secs));
         }
         self.lighting_dim_pct_spin.set_sensitive(controls.lighting_dim_params_sensitive);
-        if (self.lighting_dim_pct_spin.value() - f64::from(controls.lighting_dim_percent)).abs() > f64::EPSILON {
+        if !spin_active[SpinKind::LightingDimPct as usize]
+            && (self.lighting_dim_pct_spin.value() - f64::from(controls.lighting_dim_percent)).abs() > f64::EPSILON
+        {
             self.lighting_dim_pct_spin.set_value(f64::from(controls.lighting_dim_percent));
         }
         self.lighting_off_switch.set_sensitive(controls.lighting_idle_sensitive);
@@ -1477,7 +1668,9 @@ impl ConfigView {
             self.lighting_off_switch.set_active(controls.lighting_off_active);
         }
         self.lighting_off_spin.set_sensitive(controls.lighting_off_param_sensitive);
-        if (self.lighting_off_spin.value() - f64::from(controls.lighting_off_secs)).abs() > f64::EPSILON {
+        if !spin_active[SpinKind::LightingOffSecs as usize]
+            && (self.lighting_off_spin.value() - f64::from(controls.lighting_off_secs)).abs() > f64::EPSILON
+        {
             self.lighting_off_spin.set_value(f64::from(controls.lighting_off_secs));
         }
         self.slow_sleep_combo.set_sensitive(controls.slow_sleep_sensitive);

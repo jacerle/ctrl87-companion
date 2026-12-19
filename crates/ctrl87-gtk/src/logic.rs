@@ -3,16 +3,14 @@
 //! Kept free of GTK widget dependencies so every edge case can be unit-tested headlessly.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use ctrl87_core::Error;
 use ctrl87_core::asset_library::{
-    AssetLibrary, BackupAndExtractReport, BudgetSummary, ExtractionStatus, LibrarySource, MAX_SPEED_PERCENT,
-    MIN_SPEED_PERCENT, SlotEntry, StockBackupInfo,
+    AssetLibrary, BudgetSummary, LibrarySource, MAX_SPEED_PERCENT, MIN_SPEED_PERCENT, SlotEntry,
 };
 use ctrl87_core::asset_partition::{DisplaySlot, FLAG_MONO_GRADIENT, MAX_DISPLAY_SLOTS, MAX_SIZE, SlotEncoding};
 use ctrl87_core::assets::display::{self, COLS, Frame, ROWS};
-use ctrl87_core::assets::extractor::{ExtractorRegistry, SlotOrigin};
+use ctrl87_core::assets::extractor::SlotOrigin;
 use ctrl87_core::assets::media::{DEFAULT_ANIMATION_DELAY_MS, DownscaleFilter, MediaImportOptions, ScaleMode};
 use ctrl87_core::config::{
     BatteryChargeState, BatteryStatus, CrashLogStatus, DEEP_SLEEP_MAX_SECS, DEEP_SLEEP_MIN_SECS, DeepSleep,
@@ -268,15 +266,6 @@ impl Default for ConfigRememberedValues {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ConfigControlsState {
-    /// Subtitle shown on the status row.
-    pub status_subtitle: String,
-    /// Symbolic icon name for the status row prefix.
-    pub status_icon: &'static str,
-    /// Optional libadwaita semantic CSS class (`"success"` or `"warning"`) for the status row icon.
-    pub status_css_class: Option<&'static str>,
-    /// Whether the Refresh button is sensitive.
-    pub refresh_sensitive: bool,
-
     // --- Battery & Wireless (Issue #6) ---
     /// Battery row presentation.
     pub battery: BatteryDisplay,
@@ -407,10 +396,6 @@ impl ConfigControlsState {
         let clamped_dim = remembered.dim_after_secs.clamp(DEEP_SLEEP_MIN_SECS, DEEP_SLEEP_MAX_SECS);
         let clamped_off = remembered.off_after_secs.clamp(DEEP_SLEEP_MIN_SECS, DEEP_SLEEP_MAX_SECS);
         let mut base = Self {
-            status_subtitle: String::new(),
-            status_icon: "input-keyboard-symbolic",
-            status_css_class: None,
-            refresh_sensitive: false,
             battery: BatteryDisplay::from_status(None),
             wireless_output_sensitive: false,
             wireless_output_index: 0,
@@ -466,38 +451,9 @@ impl ConfigControlsState {
         };
 
         match state {
-            ConfigViewState::Unavailable { reason } => {
-                base.status_subtitle.clone_from(reason);
-                base.status_icon = "dialog-warning-symbolic";
-                base.status_css_class = Some("warning");
-                base.refresh_sensitive = !global_busy;
-                base
-            }
-            ConfigViewState::Loading => {
-                base.status_subtitle = String::from("Reading settings from keyboard…");
-                base
-            }
+            ConfigViewState::Unavailable { .. } | ConfigViewState::Loading => base,
             ConfigViewState::Ready { config, applying } => {
                 let editable = !*applying && !global_busy;
-                let any_known = config.display_key_labels.is_some()
-                    || config.display.is_some()
-                    || config.logo.is_some()
-                    || config.deep_sleep.is_some()
-                    || config.lighting_idle.is_some()
-                    || config.battery.is_some()
-                    || config.wireless.is_some();
-                if *applying {
-                    base.status_subtitle = String::from("Applying setting to keyboard…");
-                } else if any_known {
-                    base.status_subtitle = String::from("Connected — live settings loaded");
-                    base.status_icon = "object-select-symbolic";
-                    base.status_css_class = Some("success");
-                } else {
-                    base.status_subtitle = String::from("Connected — firmware did not report configurable settings");
-                    base.status_icon = "dialog-warning-symbolic";
-                    base.status_css_class = Some("warning");
-                }
-                base.refresh_sensitive = editable;
 
                 // Battery & Wireless
                 base.battery = BatteryDisplay::from_status(config.battery);
@@ -790,71 +746,83 @@ impl PerKeyEditorState {
     }
 }
 
-/// Visual tone for the keyboard connection status row.
+/// Action triggered by the global status banner's button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeviceStatusTone {
-    /// Device detection is in progress.
-    Checking,
-    /// Keyboard is connected in normal firmware mode.
-    Connected,
-    /// Keyboard is connected in ROM loader mode (`a700:0002`).
-    InLoader,
-    /// No keyboard found or USB/detection error.
-    Disconnected,
+pub enum BannerAction {
+    /// No button shown.
+    None,
+    /// Re-run USB device detection.
+    Retry,
+    /// Exit the NationalChip ROM loader (`a700:0002`).
+    LeaveLoader,
+    /// Copy the udev rules install command to the clipboard.
+    CopyUdevCommand,
 }
 
-/// UI-ready presentation for the Keyboard tab's connection status row.
+/// Pure presentation for the window-wide `adw::Banner` shown beneath the header bar.
+///
+/// Hidden whenever the keyboard is connected and running Ctrl87 firmware.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceStatusDisplay {
-    /// Subtitle text shown under "Connected Device".
-    pub subtitle: String,
-    /// Symbolic icon name for the row prefix.
-    pub icon_name: &'static str,
-    /// Visual tone controlling icon/row CSS classes.
-    pub tone: DeviceStatusTone,
-    /// Whether the contextual "Leave Loader" recovery button should be visible.
-    pub show_leave_loader: bool,
+pub struct StatusBannerDisplay {
+    /// Whether the banner is visible.
+    pub revealed: bool,
+    /// Banner message text.
+    pub title: String,
+    /// Optional button label (`""` hides the button).
+    pub button_label: &'static str,
+    /// Action performed when the banner button is clicked.
+    pub action: BannerAction,
 }
 
-impl DeviceStatusDisplay {
-    /// Neutral "checking" state shown while detection is running.
+impl StatusBannerDisplay {
+    /// Hidden banner state (used during initial detection and while Ctrl87 firmware is connected).
     #[must_use]
-    pub fn checking() -> Self {
+    pub const fn hidden() -> Self {
+        Self { revealed: false, title: String::new(), button_label: "", action: BannerAction::None }
+    }
+
+    /// USB permission banner instructing the user to install the udev rules.
+    #[must_use]
+    pub fn usb_permission() -> Self {
         Self {
-            subtitle: String::from("Checking…"),
-            icon_name: "input-keyboard-symbolic",
-            tone: DeviceStatusTone::Checking,
-            show_leave_loader: false,
+            revealed: true,
+            title: String::from("USB permission denied — install the udev rules to access the CTRL87 without sudo."),
+            button_label: "Copy Install Command",
+            action: BannerAction::CopyUdevCommand,
         }
     }
 
-    /// Maps a `device::detect()` outcome to icon, subtitle, tone, and conditional recovery controls.
+    /// Maps a `device::detect()` outcome to the global banner state.
     #[must_use]
     pub fn from_detection(result: &Result<DeviceState, Error>) -> Self {
         match result {
+            Ok(DeviceState::Ctrl87 { .. }) => Self::hidden(),
             Ok(DeviceState::NotFound) => Self {
-                subtitle: String::from("No CTRL87 keyboard connected"),
-                icon_name: "dialog-warning-symbolic",
-                tone: DeviceStatusTone::Disconnected,
-                show_leave_loader: false,
-            },
-            Ok(dev @ (DeviceState::Vendor { .. } | DeviceState::Ctrl87 { .. })) => Self {
-                subtitle: dev.to_string(),
-                icon_name: "object-select-symbolic",
-                tone: DeviceStatusTone::Connected,
-                show_leave_loader: false,
+                revealed: true,
+                title: String::from("No CTRL87 keyboard detected — connect via USB"),
+                button_label: "Retry",
+                action: BannerAction::Retry,
             },
             Ok(DeviceState::InLoader) => Self {
-                subtitle: String::from("In ROM loader mode (a700:0002)"),
-                icon_name: "dialog-warning-symbolic",
-                tone: DeviceStatusTone::InLoader,
-                show_leave_loader: true,
+                revealed: true,
+                title: String::from("Keyboard is in ROM loader mode"),
+                button_label: "Leave Loader",
+                action: BannerAction::LeaveLoader,
             },
-            Err(e) => Self {
-                subtitle: format!("Error: {e}"),
-                icon_name: "dialog-error-symbolic",
-                tone: DeviceStatusTone::Disconnected,
-                show_leave_loader: false,
+            Ok(DeviceState::Vendor { version }) => Self {
+                revealed: true,
+                title: format!(
+                    "Vendor firmware {version} detected — flash Ctrl87 firmware to enable live configuration"
+                ),
+                button_label: "",
+                action: BannerAction::None,
+            },
+            Err(Error::UsbPermission(_)) => Self::usb_permission(),
+            Err(other) => Self {
+                revealed: true,
+                title: format!("Unable to detect keyboard: {other}"),
+                button_label: "Retry",
+                action: BannerAction::Retry,
             },
         }
     }
@@ -1143,133 +1111,6 @@ fn hsv_to_rgb(hue_deg: u16) -> [u8; 3] {
     }
 }
 
-/// State machine for the Guided First-Time Setup wizard.
-#[derive(Debug, Clone)]
-pub enum SetupState {
-    /// Step 1: Choose **Stock Backup** path and **Asset Library** folder, then dump and extract.
-    BackupAndExtract,
-    /// Step 2 (only on unsupported stock firmware): Show non-blocking warning and offer a supported stock firmware file
-    /// or custom-only fallback.
-    UnsupportedStockFirmware {
-        /// Saved untouched **Stock Backup** metadata.
-        backup: StockBackupInfo,
-        /// Target **Asset Library** directory.
-        library_dir: PathBuf,
-        /// Human-readable warning from the extractor registry.
-        warning: String,
-        /// Supported stock firmware versions (e.g. `["1.13"]`).
-        supported_versions: Vec<String>,
-    },
-    /// Step 3: **Stock Backup** and **Asset Library** are ready; select RMK firmware and flash Bank A + Bank B.
-    ReadyToFlash {
-        /// Saved untouched **Stock Backup** metadata.
-        backup: StockBackupInfo,
-        /// Populated **Asset Library** directory.
-        library_dir: PathBuf,
-        /// Human-readable library summary.
-        library_summary: String,
-        /// Exact Bank B budget summary for the library.
-        budget: BudgetSummary,
-    },
-    /// Step 4: Guided setup finished cleanly.
-    Complete {
-        /// Saved untouched **Stock Backup** metadata.
-        backup: StockBackupInfo,
-        /// Populated **Asset Library** directory.
-        library_dir: PathBuf,
-        /// Summary of the completed flash write.
-        flash_summary: String,
-    },
-}
-
-impl SetupState {
-    /// Transitions from Step 1 after `backup_and_extract_from_device` completes.
-    #[must_use]
-    pub fn from_backup_report(report: BackupAndExtractReport, library_dir: PathBuf) -> Self {
-        match (report.extraction, report.library) {
-            (ExtractionStatus::Extracted { .. }, Some(lib)) => Self::ReadyToFlash {
-                backup: report.backup,
-                library_dir,
-                library_summary: format_library_summary(&lib),
-                budget: lib.budget(),
-            },
-            (ExtractionStatus::UnsupportedFirmware { warning, supported_versions }, _) => {
-                Self::UnsupportedStockFirmware { backup: report.backup, library_dir, warning, supported_versions }
-            }
-            (ExtractionStatus::Extracted { .. }, None) => Self::UnsupportedStockFirmware {
-                backup: report.backup,
-                library_dir,
-                warning: String::from("Automatic extraction did not produce an Asset Library."),
-                supported_versions: ExtractorRegistry::builtin()
-                    .supported_versions()
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
-            },
-        }
-    }
-
-    /// Transitions from [`SetupState::UnsupportedStockFirmware`] once an **Asset Library** has been populated (either
-    /// from a user-supplied stock firmware file or initialized as custom-only).
-    #[must_use]
-    pub fn with_library(self, lib: &AssetLibrary) -> Self {
-        match self {
-            Self::UnsupportedStockFirmware { backup, library_dir, .. }
-            | Self::ReadyToFlash { backup, library_dir, .. } => Self::ReadyToFlash {
-                backup,
-                library_dir,
-                library_summary: format_library_summary(lib),
-                budget: lib.budget(),
-            },
-            other => other,
-        }
-    }
-
-    /// Transitions from [`SetupState::ReadyToFlash`] to [`SetupState::Complete`] after combined flashing succeeds.
-    #[must_use]
-    pub fn with_flash_complete(self, flash_summary: String) -> Self {
-        match self {
-            Self::ReadyToFlash { backup, library_dir, .. } => Self::Complete { backup, library_dir, flash_summary },
-            other => other,
-        }
-    }
-
-    /// Whether combined Bank A + Bank B flashing is permitted given whether a firmware source has been selected.
-    #[must_use]
-    pub const fn can_flash_combined(&self, has_firmware_selected: bool) -> bool {
-        match self {
-            Self::ReadyToFlash { budget, .. } => has_firmware_selected && budget.fits,
-            Self::BackupAndExtract | Self::UnsupportedStockFirmware { .. } | Self::Complete { .. } => false,
-        }
-    }
-
-    /// Stack page name matching the current wizard step.
-    #[must_use]
-    pub const fn page_name(&self) -> &'static str {
-        match self {
-            Self::BackupAndExtract => "step-backup",
-            Self::UnsupportedStockFirmware { .. } => "step-unsupported",
-            Self::ReadyToFlash { .. } => "step-flash",
-            Self::Complete { .. } => "step-done",
-        }
-    }
-}
-
-/// Computes a fresh timestamped pre-write backup path in the same directory as `stock_backup`, guaranteed never to
-/// overwrite `stock_backup` or any existing file.
-#[must_use]
-pub fn pre_write_backup_path(stock_backup: &Path) -> PathBuf {
-    let dir = stock_backup.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let mut candidate = dir.join(format!("ctrl87-prewrite-backup-{ts}.bin"));
-    let mut suffix = 2u32;
-    while candidate.exists() || candidate == stock_backup {
-        candidate = dir.join(format!("ctrl87-prewrite-backup-{ts}-{suffix}.bin"));
-        suffix += 1;
-    }
-    candidate
-}
-
 /// Maps [`ScaleMode`] to its ComboRow index (`0 = Fit`, `1 = CenterCrop`).
 #[must_use]
 pub const fn scale_mode_to_index(mode: ScaleMode) -> u32 {
@@ -1354,15 +1195,6 @@ pub fn import_options_from_controls(
         max_frames: spin_to_max_frames(max_frames_spin),
         reactive_speed,
     }
-}
-
-/// Returns `true` when running inside a Flatpak sandbox (`/.flatpak-info` is present).
-///
-/// Inside Flatpak without `--filesystem=home`, `$HOME` is an ephemeral tmpfs, so file/folder paths must be chosen
-/// through the XDG portal instead of defaulting to `$HOME`.
-#[must_use]
-pub fn is_flatpak() -> bool {
-    Path::new("/.flatpak-info").exists()
 }
 
 /// Persisted UI preferences for the GTK frontend (last opened **Asset Library** and separate file-picker folders).
@@ -1723,54 +1555,6 @@ mod tests {
     }
 
     #[test]
-    fn setup_state_handles_non_113_warning_and_custom_only_fallback() {
-        let backup =
-            StockBackupInfo { path: PathBuf::from("/tmp/stock.bin"), size: 1024 * 1024, sha256: "a".repeat(64) };
-        let report = BackupAndExtractReport {
-            backup: backup.clone(),
-            extraction: ExtractionStatus::UnsupportedFirmware {
-                warning: "Unknown stock fw 1.15".into(),
-                supported_versions: vec!["1.13".into()],
-            },
-            library: None,
-        };
-
-        let state = SetupState::from_backup_report(report, PathBuf::from("/tmp/lib"));
-        assert_eq!(state.page_name(), "step-unsupported");
-        assert!(!state.can_flash_combined(true));
-
-        let temp_dir = std::env::temp_dir().join(format!("ctrl87-gtk-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        let lib = AssetLibrary::init_custom_only(&temp_dir).expect("init custom-only");
-
-        let ready = state.with_library(&lib);
-        assert_eq!(ready.page_name(), "step-flash");
-        assert!(!ready.can_flash_combined(false));
-        assert!(ready.can_flash_combined(true));
-
-        let done = ready.with_flash_complete("Written and verified".into());
-        assert_eq!(done.page_name(), "step-done");
-        assert!(!done.can_flash_combined(true));
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn setup_state_blocks_combined_flash_when_over_budget() {
-        let state = SetupState::ReadyToFlash {
-            backup: StockBackupInfo {
-                path: PathBuf::from("/tmp/stock.bin"),
-                size: 1024 * 1024,
-                sha256: "b".repeat(64),
-            },
-            library_dir: PathBuf::from("/tmp/lib"),
-            library_summary: "Custom".into(),
-            budget: sample_budget(MAX_SIZE + 1, 1, vec![]),
-        };
-        assert!(!state.can_flash_combined(true));
-    }
-
-    #[test]
     fn format_plan_is_concise_and_keeps_actionable_warnings() {
         let summary = format_plan(Some((Path::new("/tmp/bak.bin"), "0123456789abcdef")), false, Some(36_314), true);
         assert!(summary.contains("Backup saved: /tmp/bak.bin"), "summary:\n{summary}");
@@ -1799,30 +1583,6 @@ mod tests {
         assert_eq!(encoding_to_index(opts.encoding), 1);
         assert!((max_frames_to_spin(opts.max_frames) - 24.0).abs() < f64::EPSILON);
         assert_eq!(spin_to_max_frames(0.0), None);
-    }
-
-    #[test]
-    fn pre_write_backup_path_stays_in_same_dir_and_never_collides_with_stock_backup() {
-        let dir = std::env::temp_dir().join(format!("ctrl87-prewrite-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let stock = dir.join("ctrl87-stock-backup-123.bin");
-        std::fs::write(&stock, b"stock").expect("write stock");
-
-        let first = pre_write_backup_path(&stock);
-        assert_eq!(first.parent(), Some(dir.as_path()));
-        assert_ne!(first, stock);
-        assert!(!first.exists());
-
-        // If `first` already exists, a subsequent call chooses a non-colliding path.
-        std::fs::write(&first, b"existing").expect("write first");
-        let second = pre_write_backup_path(&stock);
-        assert_eq!(second.parent(), Some(dir.as_path()));
-        assert_ne!(second, stock);
-        assert_ne!(second, first);
-        assert!(!second.exists());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1920,35 +1680,35 @@ mod tests {
     }
 
     #[test]
-    fn device_status_display_maps_all_detection_states() {
-        let checking = DeviceStatusDisplay::checking();
-        assert_eq!(checking.tone, DeviceStatusTone::Checking);
-        assert!(!checking.show_leave_loader);
+    fn status_banner_display_maps_all_detection_states() {
+        let hidden = StatusBannerDisplay::hidden();
+        assert!(!hidden.revealed);
+        assert_eq!(hidden.action, BannerAction::None);
 
-        let not_found = DeviceStatusDisplay::from_detection(&Ok(DeviceState::NotFound));
-        assert_eq!(not_found.tone, DeviceStatusTone::Disconnected);
-        assert!(!not_found.show_leave_loader);
-        assert!(not_found.subtitle.contains("No CTRL87"));
+        let ctrl87 = StatusBannerDisplay::from_detection(&Ok(DeviceState::Ctrl87 { version: Some("M4 0.14".into()) }));
+        assert!(!ctrl87.revealed);
 
-        let vendor = DeviceStatusDisplay::from_detection(&Ok(DeviceState::Vendor { version: "1.13".into() }));
-        assert_eq!(vendor.tone, DeviceStatusTone::Connected);
-        assert!(!vendor.show_leave_loader);
-        assert!(vendor.subtitle.contains("1.13"));
+        let not_found = StatusBannerDisplay::from_detection(&Ok(DeviceState::NotFound));
+        assert!(not_found.revealed);
+        assert_eq!(not_found.action, BannerAction::Retry);
+        assert!(not_found.title.contains("No CTRL87"));
 
-        let ctrl87 = DeviceStatusDisplay::from_detection(&Ok(DeviceState::Ctrl87 { version: Some("M4 0.14".into()) }));
-        assert_eq!(ctrl87.tone, DeviceStatusTone::Connected);
-        assert_eq!(ctrl87.icon_name, "object-select-symbolic");
-        assert!(!ctrl87.show_leave_loader);
-        assert!(ctrl87.subtitle.contains("M4 0.14"));
+        let vendor = StatusBannerDisplay::from_detection(&Ok(DeviceState::Vendor { version: "1.13".into() }));
+        assert!(vendor.revealed);
+        assert_eq!(vendor.action, BannerAction::None);
+        assert!(vendor.title.contains("1.13"));
 
-        let loader = DeviceStatusDisplay::from_detection(&Ok(DeviceState::InLoader));
-        assert_eq!(loader.tone, DeviceStatusTone::InLoader);
-        assert!(loader.show_leave_loader);
+        let loader = StatusBannerDisplay::from_detection(&Ok(DeviceState::InLoader));
+        assert!(loader.revealed);
+        assert_eq!(loader.action, BannerAction::LeaveLoader);
 
-        let err = DeviceStatusDisplay::from_detection(&Err(Error::UsbPermission("a700:0002".into())));
-        assert_eq!(err.tone, DeviceStatusTone::Disconnected);
-        assert!(!err.show_leave_loader);
-        assert!(err.subtitle.starts_with("Error:"));
+        let perm = StatusBannerDisplay::from_detection(&Err(Error::UsbPermission("a700:0002".into())));
+        assert!(perm.revealed);
+        assert_eq!(perm.action, BannerAction::CopyUdevCommand);
+
+        let other_err = StatusBannerDisplay::from_detection(&Err(Error::SeveralDevices));
+        assert!(other_err.revealed);
+        assert_eq!(other_err.action, BannerAction::Retry);
     }
 
     #[test]
@@ -1987,7 +1747,7 @@ mod tests {
             applying: false,
         };
 
-        // Unavailable: all editable controls greyed out, refresh enabled unless global_busy.
+        // Unavailable: all editable controls greyed out.
         let unavail = ConfigControlsState::from_state(
             &ConfigViewState::Unavailable { reason: "disconnected".into() },
             rem,
@@ -1998,15 +1758,9 @@ mod tests {
         assert!(!unavail.deep_sleep_timeout_sensitive);
         assert!(!unavail.per_key_sensitive);
         assert!(!unavail.keymap_reset_sensitive);
-        assert!(unavail.refresh_sensitive);
 
-        let unavail_busy =
-            ConfigControlsState::from_state(&ConfigViewState::Unavailable { reason: "disconnected".into() }, rem, true);
-        assert!(!unavail_busy.refresh_sensitive);
-
-        // Loading: everything greyed out including refresh.
+        // Loading: everything greyed out.
         let loading = ConfigControlsState::from_state(&ConfigViewState::Loading, rem, false);
-        assert!(!loading.refresh_sensitive);
         assert!(!loading.display_labels_sensitive);
         assert!(!loading.deep_sleep_switch_sensitive);
         assert!(!loading.deep_sleep_timeout_sensitive);
@@ -2024,21 +1778,18 @@ mod tests {
             rem,
             false,
         );
-        assert!(!applying.refresh_sensitive);
         assert!(!applying.display_labels_sensitive);
         assert!(!applying.deep_sleep_switch_sensitive);
         assert!(!applying.deep_sleep_timeout_sensitive);
 
         // Global busy while Ready: everything greyed out.
         let busy = ConfigControlsState::from_state(&ready_both, rem, true);
-        assert!(!busy.refresh_sensitive);
         assert!(!busy.display_labels_sensitive);
         assert!(!busy.deep_sleep_switch_sensitive);
         assert!(!busy.deep_sleep_timeout_sensitive);
 
         // Ready with both settings known and deep sleep enabled.
         let live = ConfigControlsState::from_state(&ready_both, rem, false);
-        assert!(live.refresh_sensitive);
         assert!(live.display_labels_sensitive);
         assert!(live.display_labels_active);
         assert!(live.deep_sleep_switch_sensitive);
@@ -2076,8 +1827,6 @@ mod tests {
             rem,
             false,
         );
-        assert_eq!(partial.status_icon, "object-select-symbolic");
-        assert_eq!(partial.status_css_class, Some("success"));
         assert!(partial.display_labels_sensitive);
         assert_eq!(partial.display_labels_subtitle, DISPLAY_LABELS_SUBTITLE);
         assert!(!partial.deep_sleep_switch_sensitive);

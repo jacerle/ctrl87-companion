@@ -5,7 +5,6 @@ mod config_view;
 mod firmware_info_dialog;
 mod logic;
 mod per_key_dialog;
-mod setup_dialog;
 mod window;
 mod worker;
 
@@ -22,9 +21,6 @@ use libadwaita::prelude::*;
 pub const APP_ID: &str = "io.github.jacerle.Ctrl87Flasher";
 
 const APP_CSS: &str = "\
-row.status-disconnected {
-    background-color: alpha(@error_bg_color, 0.14);
-}
 label.diag-pill {
     font-weight: 600;
     padding: 2px 8px;
@@ -90,7 +86,7 @@ fn schedule_screenshots(
         let page_prefix = std::env::var("CTRL87_SCREENSHOT_PAGE")
             .ok()
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| String::from("keyboard"));
+            .unwrap_or_else(|| String::from("configuration"));
         let light_path = out_dir.join(format!("{page_prefix}-light.png"));
         if let Err(e) = capture_window_png(&win_c, &light_path) {
             eprintln!("light screenshot failed: {e}");

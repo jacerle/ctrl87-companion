@@ -3,6 +3,16 @@
 All notable user-facing changes to Ctrl87 Flasher are documented here.
 Each release section (`## [vX.Y.Z]`) is published automatically as the GitHub Release notes.
 
+## [v1.6.0] - 2026-12-19
+
+### Highlights
+
+- **Instant, Flicker-Free Configuration Updates:** Changing live keyboard settings (brightness, display options, LEDs, sleep timers, wireless output) no longer dims or locks the Configuration page or spams success toast notifications. Rapid adjustments like stepping brightness from `1` to `4` queue smoothly in order and coalesce cleanly over USB.
+- **Automatic USB Hotplug Detection:** Ctrl87 Flasher now listens to OS USB hotplug events and automatically detects when a CTRL87 keyboard is connected or disconnected, loading live settings and dismissing notifications without manual intervention.
+- **Window-Wide Connection Banner:** Replaced per-page connection cards with a single libadwaita banner beneath the header bar that stays hidden while the keyboard is connected in Ctrl87 firmware mode, and surfaces actionable alerts (**Retry**, **Leave Loader**, or **Copy Install Command** for udev permissions) across every tab when attention is needed.
+- **Streamlined 3-Tab Layout:** Removed the Guided First-Time Setup wizard and merged **Keyboard** and **Flash** into a single **Backup & Flash** tab. The app now opens directly on **Configuration** (with the redundant top status row removed), followed by **Backup & Flash** and **Asset Manager**, with a **Refresh** button in the header bar.
+- **Clearer Display Option Subtitles & Tab Switching Fix:** Clarified which display animations and Key Labels are affected by *Animation Speed*, *Rainbow Colour*, and *Colour*, and fixed initial tab-switcher initialization so switching tabs works on the first click after launch.
+
 ## [v1.5.0] - 2026-12-18
 
 ### Highlights

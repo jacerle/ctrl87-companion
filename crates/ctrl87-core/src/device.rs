@@ -9,8 +9,13 @@
 
 use std::fmt;
 use std::io::Write;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
+use futures_core::Stream;
 use nusb::MaybeFuture;
 
 use crate::xloader;
@@ -145,6 +150,59 @@ pub fn wait_for_loader(timeout: Duration) -> Result<()> {
 
 fn is_ctrl87(product: Option<&str>, serial: Option<&str>) -> bool {
     product.is_some_and(|p| p.starts_with(CTRL87_PRODUCT_PREFIX)) && serial != Some(PROBE_SERIAL)
+}
+
+fn is_matching_device(d: &nusb::DeviceInfo) -> bool {
+    let ids = (d.vendor_id(), d.product_id());
+    ids == (xloader::VID, xloader::PID)
+        || ids == VENDOR_IDS
+        || (ids == CTRL87_IDS && is_ctrl87(d.product_string(), d.serial_number()))
+}
+
+struct ThreadWaker(Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Watches OS USB hotplug events (Linux udev/netlink via `nusb`) and invokes `on_change` whenever a matching
+/// CTRL87 keyboard (Ctrl87 firmware, vendor firmware, or ROM loader) connects (`true`) or disconnects (`false`).
+///
+/// Unrelated USB devices are ignored. Blocks the calling thread until the OS watch stream ends.
+pub fn watch_hotplug(mut on_change: impl FnMut(bool)) -> Result<()> {
+    let mut tracked: Vec<nusb::DeviceId> =
+        nusb::list_devices().wait().map_err(usb)?.filter(is_matching_device).map(|d| d.id()).collect();
+    let mut watch = nusb::watch_devices().map_err(usb)?;
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+
+    loop {
+        match Pin::new(&mut watch).poll_next(&mut cx) {
+            Poll::Ready(Some(nusb::hotplug::HotplugEvent::Connected(info))) => {
+                if is_matching_device(&info) {
+                    let id = info.id();
+                    if !tracked.contains(&id) {
+                        tracked.push(id);
+                    }
+                    on_change(true);
+                }
+            }
+            Poll::Ready(Some(nusb::hotplug::HotplugEvent::Disconnected(id))) => {
+                if let Some(pos) = tracked.iter().position(|&d| d == id) {
+                    tracked.swap_remove(pos);
+                    on_change(false);
+                }
+            }
+            Poll::Ready(None) => return Ok(()),
+            Poll::Pending => thread::park(),
+        }
+    }
 }
 
 /// `0x0113` → `1.13`.

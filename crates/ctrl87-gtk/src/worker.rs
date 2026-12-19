@@ -1,11 +1,10 @@
 //! Background worker threads bridging blocking `ctrl87-core` operations to the GTK main loop.
 
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::mpsc::{self, Sender, SyncSender};
 
 use ctrl87_core::api::{CancelToken, KeyboardProfile, Phase, Progress};
-use ctrl87_core::asset_library::{self, AssetLibrary, BackupAndExtractReport, ExtractResult, StockBackupInfo};
-use ctrl87_core::assets::extractor::ExtractorRegistry;
 use ctrl87_core::config::{
     self, BatteryStatus, CrashLogStatus, DeepSleep, DisplayConfig, FirmwareInfo, KeyboardConfig, LightingIdleConfig,
     LogoConfig, LogoMode, PerKeyColors, SlowSleepMode, WirelessOutput, WirelessStatus, ZoneColour,
@@ -29,36 +28,16 @@ pub enum WriteTarget {
     BankARelease(Box<Release>),
     /// Flash a packed `C87A` **Asset Partition** into bank B (`0x78000`–`0xED000`) only.
     AssetPartition(Vec<u8>),
-    /// Flash a local Ctrl87 ABIN image into bank A and a packed **Asset Partition** into bank B together.
-    BankAAndAssets {
-        /// Ctrl87 ABIN firmware bytes for Bank A.
-        image: Vec<u8>,
-        /// Validated `C87A` Asset Partition bytes for Bank B.
-        pack: Vec<u8>,
-    },
-    /// Flash a GitHub release into bank A and a packed **Asset Partition** into bank B together.
-    BankAReleaseAndAssets {
-        /// Selected GitHub release for Bank A.
-        release: Box<Release>,
-        /// Validated `C87A` Asset Partition bytes for Bank B.
-        pack: Vec<u8>,
-    },
     /// Install vendor firmware (`0113.bin`) into bank B (overwrites any Bank B Asset Partition).
     VendorBankB(Vec<u8>),
     /// Restore a 1 MiB backup (excluding the boot area `0x0..0x2000`).
     Restore(Vec<u8>),
 }
 
-/// Outcome of a flash write operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WriteOutcome {
-    /// Write completed (or the device already matched the requested image).
-    Completed(String),
-    /// User cancelled before any sector was erased.
-    Cancelled(String),
-}
 /// Events sent from worker threads to the GTK UI thread.
 pub enum UiEvent {
+    /// OS USB hotplug event for a matching CTRL87 device (`true` = connected, `false` = disconnected).
+    Hotplug(bool),
     /// Device detection completed.
     Detected(Result<DeviceState>),
     /// Live keyboard configuration read completed.
@@ -106,14 +85,6 @@ pub enum UiEvent {
     Finished(Result<String>),
     /// GitHub releases list loaded.
     ReleasesLoaded(Result<Vec<Release>>),
-    /// Guided setup Step 1 (Stock Backup + automatic extraction) finished.
-    GuidedBackupDone(Result<(BackupAndExtractReport, PathBuf)>),
-    /// Guided setup Step 2a (extract from user-chosen 1.13 firmware file) finished.
-    GuidedFileExtractDone(Result<ExtractResult>),
-    /// Guided setup Step 2b (custom-only library initialization) finished.
-    GuidedCustomInitDone(Result<AssetLibrary>),
-    /// Guided setup Step 3 (combined Bank A + Bank B flash) finished.
-    GuidedFlashDone(Result<WriteOutcome>),
 }
 
 /// Forwards `ctrl87-core` [`Progress`] callbacks as [`UiEvent::Progress`] messages.
@@ -165,6 +136,31 @@ fn github_source() -> GitHubReleases {
     GitHubReleases::new(DEFAULT_REPO).with_token(token)
 }
 
+/// Enqueues a CDC-ACM console operation onto a single FIFO worker thread so rapid UI changes
+/// execute in strict order without contending on the serial port.
+fn enqueue_console(job: impl FnOnce() + Send + 'static) {
+    static CONSOLE_TX: LazyLock<Sender<Box<dyn FnOnce() + Send>>> = LazyLock::new(|| {
+        let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let _ = std::thread::Builder::new().name("ctrl87-console".into()).spawn(move || {
+            for job in rx {
+                job();
+            }
+        });
+        tx
+    });
+    let _ = CONSOLE_TX.send(Box::new(job));
+}
+
+/// Starts a background USB hotplug watcher (`nusb::watch_devices`) that notifies the UI whenever
+/// a matching CTRL87 device connects or disconnects.
+pub fn spawn_hotplug_watcher(tx: Sender<UiEvent>) {
+    let _ = std::thread::Builder::new().name("ctrl87-hotplug".into()).spawn(move || {
+        let _ = device::watch_hotplug(move |connected| {
+            let _ = tx.send(UiEvent::Hotplug(connected));
+        });
+    });
+}
+
 /// Runs `device::detect` on a background thread.
 pub fn spawn_detect(tx: Sender<UiEvent>) {
     std::thread::spawn(move || {
@@ -174,168 +170,168 @@ pub fn spawn_detect(tx: Sender<UiEvent>) {
 
 /// Reads live keyboard configuration over the Ctrl87 CDC-ACM console on a background thread.
 pub fn spawn_read_config(tx: Sender<UiEvent>) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::ConfigLoaded(config::read_config()));
     });
 }
 
 /// Updates display key label visibility on the keyboard over the CDC-ACM console.
 pub fn spawn_set_display_labels(tx: Sender<UiEvent>, enabled: bool) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::DisplayLabelsSaved(config::set_display_key_labels(enabled)));
     });
 }
 
 /// Reads firmware build and compile-time diagnostics (`info`) on a background thread.
 pub fn spawn_read_firmware_info(tx: Sender<UiEvent>) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::FirmwareInfoLoaded(config::read_firmware_info()));
     });
 }
 
 /// Updates 16 × 12 display power (`display on|off`).
 pub fn spawn_set_display_on(tx: Sender<UiEvent>, on: bool) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::DisplaySaved(config::set_display_on(on)));
     });
 }
 
 /// Updates 16 × 12 display animation slot (`display slot N`).
 pub fn spawn_set_display_slot(tx: Sender<UiEvent>, slot: u8) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::DisplaySaved(config::set_display_slot(slot)));
     });
 }
 
 /// Updates 16 × 12 display brightness (`display level 0..=4`).
 pub fn spawn_set_display_level(tx: Sender<UiEvent>, level: u8) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::DisplaySaved(config::set_display_level(level)));
     });
 }
 
 /// Updates 16 × 12 display animation speed (`display speed 0..=4`).
 pub fn spawn_set_display_speed(tx: Sender<UiEvent>, speed: u8) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::DisplaySaved(config::set_display_speed(speed)));
     });
 }
 
 /// Updates 16 × 12 display colour (`display colour rainbow|0..=7`).
 pub fn spawn_set_display_colour(tx: Sender<UiEvent>, colour: ZoneColour) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::DisplaySaved(config::set_display_colour(colour)));
     });
 }
 
 /// Updates Esc logo power (`logo on|off`).
 pub fn spawn_set_logo_on(tx: Sender<UiEvent>, on: bool) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::LogoSaved(config::set_logo_on(on)));
     });
 }
 
 /// Updates Esc logo effect mode (`logo mode 0..=5`).
 pub fn spawn_set_logo_mode(tx: Sender<UiEvent>, mode: LogoMode) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::LogoSaved(config::set_logo_mode(mode)));
     });
 }
 
 /// Updates Esc logo brightness (`logo level 0..=5`).
 pub fn spawn_set_logo_level(tx: Sender<UiEvent>, level: u8) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::LogoSaved(config::set_logo_level(level)));
     });
 }
 
 /// Updates Esc logo animation speed (`logo speed 0..=4`).
 pub fn spawn_set_logo_speed(tx: Sender<UiEvent>, speed: u8) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::LogoSaved(config::set_logo_speed(speed)));
     });
 }
 
 /// Updates Esc logo colour (`logo colour rainbow|0..=7`).
 pub fn spawn_set_logo_colour(tx: Sender<UiEvent>, colour: ZoneColour) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::LogoSaved(config::set_logo_colour(colour)));
     });
 }
 
 /// Updates automatic deep sleep configuration on the keyboard over the CDC-ACM console.
 pub fn spawn_set_deep_sleep(tx: Sender<UiEvent>, setting: DeepSleep) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::DeepSleepSaved(config::set_deep_sleep(setting)));
     });
 }
 
 /// Updates idle clock scaling mode (`power slow off|pll|idle`).
 pub fn spawn_set_slow_sleep(tx: Sender<UiEvent>, mode: SlowSleepMode) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::SlowSleepSaved(config::set_slow_sleep(mode)));
     });
 }
 
 /// Updates lighting & display idle dim timeout.
 pub fn spawn_set_lighting_idle_dim(tx: Sender<UiEvent>, secs: Option<u16>) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::LightingIdleSaved(config::set_lighting_idle_dim(secs)));
     });
 }
 
 /// Updates lighting & display idle shutoff timeout.
 pub fn spawn_set_lighting_idle_off(tx: Sender<UiEvent>, secs: Option<u16>) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::LightingIdleSaved(config::set_lighting_idle_off(secs)));
     });
 }
 
 /// Updates lighting & display dimmed brightness percentage.
 pub fn spawn_set_lighting_idle_percent(tx: Sender<UiEvent>, pct: u8) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::LightingIdleSaved(config::set_lighting_idle_percent(pct)));
     });
 }
 
 /// Refreshes battery status (`battery`).
 pub fn spawn_read_battery(tx: Sender<UiEvent>) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::BatteryLoaded(config::read_battery()));
     });
 }
 
 /// Switches active wireless output (`USB`, `2.4 GHz`, or `BT1`–`BT3`).
 pub fn spawn_set_wireless_output(tx: Sender<UiEvent>, output: WirelessOutput) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::WirelessSaved(config::set_wireless_output(output)));
     });
 }
 
 /// Starts 2.4 GHz dongle pairing (`radio pair`).
 pub fn spawn_pair_radio(tx: Sender<UiEvent>) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::WirelessPairDone(config::pair_radio()));
     });
 }
 
 /// Clears bond and starts Bluetooth pairing on `slot` (`1..=3`).
 pub fn spawn_pair_ble(tx: Sender<UiEvent>, slot: u8) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::WirelessPairDone(config::pair_ble(slot)));
     });
 }
 
 /// Clears the keyboard crash log alert (`crash clear`).
 pub fn spawn_clear_crash_log(tx: Sender<UiEvent>) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::CrashLogUpdated(config::clear_crash_log()));
     });
 }
 
 /// Erases RMK keymap & Vial settings (`keymap reset`) and re-detects after reboot.
 pub fn spawn_reset_keymap(tx: Sender<UiEvent>) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let res = config::reset_keymap();
         let ok = res.is_ok();
         let _ = tx.send(UiEvent::KeymapResetDone(res));
@@ -349,28 +345,28 @@ pub fn spawn_reset_keymap(tx: Sender<UiEvent>) {
 
 /// Reads the 84-key static RGB colour map from the keyboard (`backlight custom get`).
 pub fn spawn_read_per_key_colors(tx: Sender<UiEvent>) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::PerKeyLoaded(config::read_per_key_colors()));
     });
 }
 
 /// Writes all 84 static RGB key colours to the keyboard and activates custom mode.
 pub fn spawn_write_per_key_colors(tx: Sender<UiEvent>, colors: PerKeyColors) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = tx.send(UiEvent::PerKeySaved(config::write_per_key_colors(&colors, true)));
     });
 }
 
 /// Sends a best-effort live preview update for a single key to the keyboard.
 pub fn spawn_preview_per_key(idx: u8, rgb: [u8; 3]) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = config::write_per_key_range(idx, &[rgb]);
     });
 }
 
 /// Sends a best-effort live preview fill for all 84 keys to the keyboard.
 pub fn spawn_preview_fill(rgb: [u8; 3]) {
-    std::thread::spawn(move || {
+    enqueue_console(move || {
         let _ = config::fill_per_key_colors(rgb);
     });
 }
@@ -416,111 +412,11 @@ pub fn spawn_dump(tx: Sender<UiEvent>, output: PathBuf, cancel: CancelToken) {
     });
 }
 
-/// Guided setup Step 1: takes a verified double-read **Stock Backup** (refusing to overwrite an existing file),
-/// immediately writes its `.sha256` sidecar, attempts automatic extraction into `library_dir` (preserving the saved
-/// Stock Backup even if extraction fails), and ALWAYS closes the loader session.
-pub fn spawn_guided_backup_and_extract(
-    tx: Sender<UiEvent>,
-    backup_path: PathBuf,
-    library_dir: PathBuf,
-    cancel: CancelToken,
-) {
-    std::thread::spawn(move || {
-        let res = (|| -> Result<(BackupAndExtractReport, PathBuf)> {
-            let stage = load_stage(&tx)?;
-            let keyboard = Ctrl87::new(stage);
-            let _ = tx.send(UiEvent::Status("Connecting to keyboard…".into()));
-            let found = keyboard.detect()?;
-            keyboard.enter_loader(&found)?;
-            let mut session = keyboard.open_session()?;
-            let mut progress = ChannelProgress::new(tx.clone());
-
-            let backup_res = asset_library::backup_from_device(&mut session, &backup_path, &mut progress, &cancel);
-            // `backup_from_device` does NOT close the loader session — always leave cleanly.
-            let close_res = keyboard.close_session(session);
-            let (flash, backup) = backup_res?;
-            close_res?;
-
-            // Write the `.sha256` sidecar immediately after `save_stock_backup` succeeds.
-            write_sha256_sidecar(&backup.path, &backup.sha256)?;
-
-            let registry = ExtractorRegistry::builtin();
-            let report =
-                match AssetLibrary::extract_from_bytes(&library_dir, &flash, &registry, Some(backup.sha256.clone())) {
-                    Ok(ExtractResult::Extracted { library, status }) => {
-                        BackupAndExtractReport { backup, extraction: status, library: Some(library) }
-                    }
-                    Ok(ExtractResult::Unsupported { warning, supported_versions }) => BackupAndExtractReport {
-                        backup,
-                        extraction: asset_library::ExtractionStatus::UnsupportedFirmware {
-                            warning,
-                            supported_versions,
-                        },
-                        library: None,
-                    },
-                    Err(err) => BackupAndExtractReport {
-                        backup,
-                        extraction: asset_library::ExtractionStatus::UnsupportedFirmware {
-                            warning: format!(
-                                "Your Stock Backup was saved untouched, but automatic asset extraction failed: {err}.\n\
-                             You can choose a supported firmware file or initialize a custom-only Asset Library."
-                            ),
-                            supported_versions: registry.supported_versions().into_iter().map(str::to_owned).collect(),
-                        },
-                        library: None,
-                    },
-                };
-            Ok((report, library_dir))
-        })();
-        let _ = tx.send(UiEvent::GuidedBackupDone(res));
-        std::thread::sleep(std::time::Duration::from_millis(800));
-        let _ = tx.send(UiEvent::Detected(device::detect()));
-    });
-}
-
-/// Guided setup Step 2a: extracts stock assets from a user-selected 1.13 firmware file or Stock Backup.
-pub fn spawn_guided_extract_file(tx: Sender<UiEvent>, library_dir: PathBuf, source_path: PathBuf) {
-    std::thread::spawn(move || {
-        let _ = tx.send(UiEvent::Status("Extracting stock assets from firmware file…".into()));
-        let registry = ExtractorRegistry::builtin();
-        let res = AssetLibrary::extract_from_file(&library_dir, &source_path, &registry);
-        let _ = tx.send(UiEvent::GuidedFileExtractDone(res));
-    });
-}
-
-/// Guided setup Step 2b: initializes a custom-only **Asset Library**.
-pub fn spawn_guided_init_custom(tx: Sender<UiEvent>, library_dir: PathBuf) {
-    std::thread::spawn(move || {
-        let _ = tx.send(UiEvent::Status("Initializing custom-only Asset Library…".into()));
-        let res = AssetLibrary::init_custom_only(&library_dir);
-        let _ = tx.send(UiEvent::GuidedCustomInitDone(res));
-    });
-}
-
 /// Executes the safe write flow, optionally saving a verified double-read pre-write backup first.
 pub fn spawn_write(tx: Sender<UiEvent>, target: WriteTarget, backup_path: Option<PathBuf>, cancel: CancelToken) {
     std::thread::spawn(move || {
-        let res = run_write(&tx, target, backup_path.as_deref(), &cancel).map(|outcome| match outcome {
-            WriteOutcome::Completed(msg) | WriteOutcome::Cancelled(msg) => msg,
-        });
+        let res = run_write(&tx, target, backup_path.as_deref(), &cancel);
         let _ = tx.send(UiEvent::Finished(res));
-        std::thread::sleep(std::time::Duration::from_millis(800));
-        let _ = tx.send(UiEvent::Detected(device::detect()));
-    });
-}
-
-/// Executes the guided setup Step 3 combined Bank A + Bank B write, taking a fresh pre-write backup to a separate
-/// timestamped path in the same directory so the untouched Step 1 **Stock Backup** is never modified.
-pub fn spawn_guided_flash(
-    tx: Sender<UiEvent>,
-    target: WriteTarget,
-    existing_backup: StockBackupInfo,
-    cancel: CancelToken,
-) {
-    std::thread::spawn(move || {
-        let pre_write_path = logic::pre_write_backup_path(&existing_backup.path);
-        let res = run_write(&tx, target, Some(&pre_write_path), &cancel);
-        let _ = tx.send(UiEvent::GuidedFlashDone(res));
         std::thread::sleep(std::time::Duration::from_millis(800));
         let _ = tx.send(UiEvent::Detected(device::detect()));
     });
@@ -531,17 +427,12 @@ fn run_write(
     target: WriteTarget,
     backup_path: Option<&Path>,
     cancel: &CancelToken,
-) -> Result<WriteOutcome> {
+) -> Result<String> {
     let resolved = match target {
         WriteTarget::BankARelease(rel) => {
             let _ = tx.send(UiEvent::Status(format!("Downloading {} ({})…", rel.tag, rel.asset.name)));
             let bytes = github_source().download(&rel)?;
             WriteTarget::BankA(bytes)
-        }
-        WriteTarget::BankAReleaseAndAssets { release, pack } => {
-            let _ = tx.send(UiEvent::Status(format!("Downloading {} ({})…", release.tag, release.asset.name)));
-            let bytes = github_source().download(&release)?;
-            WriteTarget::BankAAndAssets { image: bytes, pack }
         }
         other => other,
     };
@@ -581,10 +472,9 @@ fn run_write(
     let plan_res = match &resolved {
         WriteTarget::BankA(img) => write::plan_bank_a(&current, img),
         WriteTarget::AssetPartition(pack) => write::plan_asset_partition(&current, pack),
-        WriteTarget::BankAAndAssets { image, pack } => write::plan_bank_a_and_assets(&current, image, pack),
         WriteTarget::VendorBankB(img) => write::plan_vendor_bank_b(&current, img),
         WriteTarget::Restore(bak) => write::plan_restore(&current, bak),
-        WriteTarget::BankARelease(_) | WriteTarget::BankAReleaseAndAssets { .. } => unreachable!(),
+        WriteTarget::BankARelease(_) => unreachable!(),
     };
     let plan = match plan_res {
         Ok(plan) => plan,
@@ -595,12 +485,12 @@ fn run_write(
     };
     if plan.is_empty() {
         keyboard.close_session(session)?;
-        return Ok(WriteOutcome::Completed("The keyboard already holds this; nothing written".into()));
+        return Ok(String::from("The keyboard already holds this; nothing written"));
     }
 
     let boot_differs = matches!(&resolved, WriteTarget::Restore(b) if write::boot_area_differs(&current, b));
     let asset_pack_bytes = match &resolved {
-        WriteTarget::AssetPartition(pack) | WriteTarget::BankAAndAssets { pack, .. } => Some(pack.len()),
+        WriteTarget::AssetPartition(pack) => Some(pack.len()),
         _ => None,
     };
     let vendor_warning = matches!(&resolved, WriteTarget::VendorBankB(_));
@@ -612,7 +502,7 @@ fn run_write(
     let approved = reply_rx.recv().unwrap_or(false);
     if !approved {
         keyboard.close_session(session)?;
-        return Ok(WriteOutcome::Cancelled("Cancelled; nothing written".into()));
+        return Ok(String::from("Cancelled; nothing written"));
     }
 
     if let Err(e) = write::execute(&mut session, &plan, &mut progress, cancel) {
@@ -623,7 +513,7 @@ fn run_write(
         return Err(Error::Protocol(format!("{e}. The keyboard is still in loader mode; {recovery}")));
     }
     keyboard.close_session(session)?;
-    Ok(WriteOutcome::Completed(format!("Written and verified ({:#x} bytes); keyboard is restarting", plan.bytes())))
+    Ok(format!("Written and verified ({:#x} bytes); keyboard is restarting", plan.bytes()))
 }
 
 /// Fetches the list of Ctrl87 releases from GitHub on a background thread.

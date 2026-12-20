@@ -350,7 +350,7 @@ impl PerKeyDialog {
             cr.set_source_rgba(0.55, 0.55, 0.55, 0.8);
             cr.set_font_size((unit * 0.28).clamp(8.0, 12.0));
             if let Ok(ext) = cr.text_extents("16×12 Display") {
-                cr.move_to(dx + (dw - ext.width()) * 0.5, dy + (dh + ext.height()) * 0.5);
+                cr.move_to(dx + (dw - ext.width()) * 0.5, dy + f64::midpoint(dh, ext.height()));
                 let _ = cr.show_text("16×12 Display");
             }
 
@@ -397,7 +397,7 @@ impl PerKeyDialog {
                 let font_sz = if key.label.len() > 2 { unit * 0.26 } else { unit * 0.32 };
                 cr.set_font_size(font_sz.clamp(7.5, 13.0));
                 if let Ok(ext) = cr.text_extents(key.label) {
-                    cr.move_to(kx + (kw - ext.width()) * 0.5 - ext.x_bearing(), ky + (kh + ext.height()) * 0.5);
+                    cr.move_to(kx + (kw - ext.width()) * 0.5 - ext.x_bearing(), ky + f64::midpoint(kh, ext.height()));
                     let _ = cr.show_text(key.label);
                 }
             }

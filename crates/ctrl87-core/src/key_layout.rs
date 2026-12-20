@@ -177,7 +177,7 @@ mod tests {
     fn preset_colours_are_indexed_sequentially() {
         for (i, c) in PRESET_COLOURS.iter().enumerate() {
             assert_eq!(usize::from(c.index), i);
-            assert!(!c.name.is_empty());
+            assert_ne!(c.name, "");
         }
     }
 }

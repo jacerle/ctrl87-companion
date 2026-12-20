@@ -289,7 +289,7 @@ pub struct ConfigControlsState {
     pub display_slot: u8,
     /// Available Bank B display slot count.
     pub display_slot_count: u8,
-    /// Display brightness level (`0..=4`).
+    /// Display perceptual brightness level (`0..=10`).
     pub display_level: u8,
     /// Display speed UI index (`0` = Slowest .. `4` = Fastest).
     pub display_speed_ui: u32,
@@ -317,7 +317,7 @@ pub struct ConfigControlsState {
     pub logo_mode_sensitive: bool,
     /// Selected Logo effect mode index (`0..=5`).
     pub logo_mode_index: u32,
-    /// Logo brightness level (`0..=5`).
+    /// Logo perceptual brightness level (`0..=10`).
     pub logo_level: u8,
     /// Whether Logo speed is sensitive.
     pub logo_speed_sensitive: bool,
@@ -332,7 +332,17 @@ pub struct ConfigControlsState {
     /// Selected fixed logo colour (`0..=7`).
     pub logo_colour_index: u32,
 
-    // --- Per-Key Backlight (Issue #5) ---
+    // --- Backlight (Issue #5) ---
+    /// Whether the Key Backlight On/Off switch is sensitive.
+    pub backlight_on_sensitive: bool,
+    /// Active state of the Key Backlight On/Off switch.
+    pub backlight_on_active: bool,
+    /// Subtitle for the Key Backlight On/Off switch.
+    pub backlight_on_subtitle: &'static str,
+    /// Whether the Key Backlight brightness slider is sensitive.
+    pub backlight_level_sensitive: bool,
+    /// Key Backlight perceptual brightness level (`0..=10`).
+    pub backlight_level: u8,
     /// Whether the "Per-Key Static Colours" entry row is sensitive.
     pub per_key_sensitive: bool,
 
@@ -385,7 +395,14 @@ pub struct ConfigControlsState {
 
 const DISPLAY_ON_SUBTITLE: &str = "Turn the 16 × 12 dot-matrix display on or off";
 const LOGO_ON_SUBTITLE: &str = "Control the five LEDs beside the Esc key";
+const BACKLIGHT_ON_SUBTITLE: &str = "Turn per-key RGB backlighting on or off";
 const LIGHTING_DIM_SUBTITLE: &str = "Fade backlight and display after inactivity";
+
+/// Formats a `0..=10` perceptual brightness step for the slider readout label.
+#[must_use]
+pub fn format_brightness_level(level: u8) -> String {
+    if level == 0 { String::from("Off") } else { level.to_string() }
+}
 
 impl ConfigControlsState {
     /// Derives all widget sensitivity and value states from [`ConfigViewState`], remembered values, and `global_busy`.
@@ -406,7 +423,7 @@ impl ConfigControlsState {
             display_details_sensitive: false,
             display_slot: 0,
             display_slot_count: 0,
-            display_level: 2,
+            display_level: 8,
             display_speed_ui: 2,
             display_rainbow_active: true,
             display_colour_sensitive: false,
@@ -419,13 +436,18 @@ impl ConfigControlsState {
             logo_on_subtitle: LOGO_ON_SUBTITLE,
             logo_mode_sensitive: false,
             logo_mode_index: 1,
-            logo_level: 3,
+            logo_level: 7,
             logo_speed_sensitive: false,
             logo_speed_ui: 2,
             logo_rainbow_sensitive: false,
             logo_rainbow_active: true,
             logo_colour_sensitive: false,
             logo_colour_index: u32::from(remembered.logo_colour.min(7)),
+            backlight_on_sensitive: false,
+            backlight_on_active: false,
+            backlight_on_subtitle: BACKLIGHT_ON_SUBTITLE,
+            backlight_level_sensitive: false,
+            backlight_level: 7,
             per_key_sensitive: false,
             deep_sleep_switch_sensitive: false,
             deep_sleep_switch_active: false,
@@ -518,6 +540,16 @@ impl ConfigControlsState {
                     }
                 } else {
                     base.logo_on_subtitle = UNSUPPORTED_FIRMWARE_SUBTITLE;
+                }
+
+                // Key Backlight
+                if let Some(bl) = config.backlight {
+                    base.backlight_on_sensitive = editable;
+                    base.backlight_on_active = bl.on;
+                    base.backlight_level_sensitive = editable && bl.on;
+                    base.backlight_level = bl.level;
+                } else {
+                    base.backlight_on_subtitle = UNSUPPORTED_FIRMWARE_SUBTITLE;
                 }
 
                 // Per-Key Backlight editor

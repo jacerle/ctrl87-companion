@@ -3,6 +3,13 @@
 All notable user-facing changes to Ctrl87 Flasher are documented here.
 Each release section (`## [vX.Y.Z]`) is published automatically as the GitHub Release notes.
 
+## [v1.6.1] - 2026-12-20
+
+### Highlights
+
+- **Stepped Perceptual Brightness Sliders (0–10):** Replaced the Display and Esc Logo brightness spin buttons with Adwaita stepped sliders (`Off`, `1`–`10`) with tick marks and numeric readouts, matching CTRL87 firmware `v1.0.4`'s 10-step perceptual curve (reaching the hardware minimum for dark-room use, while also dimming automatic status popups).
+- **Key Backlight Power & Brightness Controls:** Added a **Key Backlight** on/off switch and stepped `0–10` brightness slider to the **Backlight** group on the Configuration page (gracefully reporting unsupported on older firmware).
+
 ## [v1.6.0] - 2026-12-19
 
 ### Highlights

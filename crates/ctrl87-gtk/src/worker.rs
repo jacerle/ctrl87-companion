@@ -6,8 +6,8 @@ use std::sync::mpsc::{self, Sender, SyncSender};
 
 use ctrl87_core::api::{CancelToken, KeyboardProfile, Phase, Progress};
 use ctrl87_core::config::{
-    self, BatteryStatus, CrashLogStatus, DeepSleep, DisplayConfig, FirmwareInfo, KeyboardConfig, LightingIdleConfig,
-    LogoConfig, LogoMode, PerKeyColors, SlowSleepMode, WirelessOutput, WirelessStatus, ZoneColour,
+    self, BacklightConfig, BatteryStatus, CrashLogStatus, DeepSleep, DisplayConfig, FirmwareInfo, KeyboardConfig,
+    LightingIdleConfig, LogoConfig, LogoMode, PerKeyColors, SlowSleepMode, WirelessOutput, WirelessStatus, ZoneColour,
 };
 use ctrl87_core::device::{self, DeviceState};
 use ctrl87_core::flashmap::FLASH_SIZE;
@@ -50,6 +50,8 @@ pub enum UiEvent {
     DisplaySaved(Result<DisplayConfig>),
     /// Esc logo LED setting update completed.
     LogoSaved(Result<LogoConfig>),
+    /// Key backlight power or brightness update completed.
+    BacklightSaved(Result<BacklightConfig>),
     /// Automatic deep sleep update completed.
     DeepSleepSaved(Result<DeepSleep>),
     /// Idle clock scaling update completed.
@@ -203,7 +205,7 @@ pub fn spawn_set_display_slot(tx: Sender<UiEvent>, slot: u8) {
     });
 }
 
-/// Updates 16 × 12 display brightness (`display level 0..=4`).
+/// Updates 16 × 12 display brightness (`display level 0..=10`).
 pub fn spawn_set_display_level(tx: Sender<UiEvent>, level: u8) {
     enqueue_console(move || {
         let _ = tx.send(UiEvent::DisplaySaved(config::set_display_level(level)));
@@ -238,10 +240,24 @@ pub fn spawn_set_logo_mode(tx: Sender<UiEvent>, mode: LogoMode) {
     });
 }
 
-/// Updates Esc logo brightness (`logo level 0..=5`).
+/// Updates Esc logo brightness (`logo level 0..=10`).
 pub fn spawn_set_logo_level(tx: Sender<UiEvent>, level: u8) {
     enqueue_console(move || {
         let _ = tx.send(UiEvent::LogoSaved(config::set_logo_level(level)));
+    });
+}
+
+/// Updates key backlight power (`backlight on|off`).
+pub fn spawn_set_backlight_on(tx: Sender<UiEvent>, on: bool) {
+    enqueue_console(move || {
+        let _ = tx.send(UiEvent::BacklightSaved(config::set_backlight_on(on)));
+    });
+}
+
+/// Updates key backlight brightness (`backlight level 0..=10`).
+pub fn spawn_set_backlight_level(tx: Sender<UiEvent>, level: u8) {
+    enqueue_console(move || {
+        let _ = tx.send(UiEvent::BacklightSaved(config::set_backlight_level(level)));
     });
 }
 

@@ -26,14 +26,16 @@ pub const IDLE_DIM_PCT_MAX: u8 = 90;
 /// Default dimmed brightness percentage.
 pub const IDLE_DIM_PCT_DEFAULT: u8 = 25;
 
-/// Maximum brightness level for the 16 × 12 dot-matrix display (`0..=4`).
-pub const DISPLAY_MAX_LEVEL: u8 = 4;
+/// Maximum perceptual brightness level for the 16 × 12 dot-matrix display (`0..=10`).
+pub const DISPLAY_MAX_LEVEL: u8 = 10;
 /// Maximum speed index for the 16 × 12 dot-matrix display (`0..=4`, where `0` is fastest and `4` is slowest).
 pub const DISPLAY_MAX_SPEED: u8 = 4;
-/// Maximum Esc logo brightness level (`0..=5`).
-pub const LOGO_MAX_LEVEL: u8 = 5;
+/// Maximum perceptual Esc logo brightness level (`0..=10`).
+pub const LOGO_MAX_LEVEL: u8 = 10;
 /// Maximum Esc logo speed index (`0..=4`, where `0` is fastest and `4` is slowest).
 pub const LOGO_MAX_SPEED: u8 = 4;
+/// Maximum perceptual key backlight brightness level (`0..=10`).
+pub const BACKLIGHT_MAX_LEVEL: u8 = 10;
 /// Maximum firmware preset colour index (`0..=7`).
 pub const COLOUR_MAX_INDEX: u8 = 7;
 
@@ -64,7 +66,7 @@ pub struct DisplayConfig {
     pub slot: u8,
     /// Total animation slots available in the Bank B Asset Partition.
     pub slot_count: u8,
-    /// Brightness level (`0..=4`).
+    /// Perceptual brightness level (`0..=10`).
     pub level: u8,
     /// Speed index (`0` = fastest .. `4` = slowest).
     pub speed: u8,
@@ -391,6 +393,15 @@ impl PerKeyColors {
     }
 }
 
+/// Key backlight power and brightness reported by `backlight` (`keys: ...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BacklightConfig {
+    /// Whether the key backlight is enabled.
+    pub on: bool,
+    /// Perceptual brightness level (`0..=10`).
+    pub level: u8,
+}
+
 /// Live configuration read from a connected Ctrl87 keyboard.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyboardConfig {
@@ -400,6 +411,8 @@ pub struct KeyboardConfig {
     pub display: Option<DisplayConfig>,
     /// Esc logo LEDs (LEDs 0–4) settings (`None` on older firmware).
     pub logo: Option<LogoConfig>,
+    /// Key backlight power and brightness (`None` on older firmware that only reports `idle:`).
+    pub backlight: Option<BacklightConfig>,
     /// Automatic deep sleep setting (`None` if not reported by this firmware).
     pub deep_sleep: Option<DeepSleep>,
     /// Idle clock scaling mode (`None` if not reported).
@@ -596,6 +609,40 @@ pub fn parse_power_slow(text: &str) -> Option<SlowSleepMode> {
             if let Some(val) = token.strip_prefix("slow=") {
                 return SlowSleepMode::parse_token(val);
             }
+        }
+    }
+    None
+}
+
+/// Parses a `keys:` response line from `backlight` such as:
+/// `keys: on, mode 1 level 7 speed 1 colour rainbow`
+#[must_use]
+pub fn parse_backlight_config(text: &str) -> Option<BacklightConfig> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("keys:") else {
+            continue;
+        };
+        let rest = rest.trim();
+        let Some((on_str, middle)) = rest.split_once(',') else {
+            continue;
+        };
+        let on = match on_str.trim() {
+            "on" => true,
+            "off" => false,
+            _ => continue,
+        };
+        let mut tokens = middle.split_whitespace();
+        let mut level = None;
+        while let Some(tok) = tokens.next() {
+            if tok == "level" {
+                level = tokens.next().and_then(|v| v.parse::<u8>().ok());
+            }
+        }
+        if let Some(level) = level
+            && level <= BACKLIGHT_MAX_LEVEL
+        {
+            return Some(BacklightConfig { on, level });
         }
     }
     None
@@ -990,13 +1037,14 @@ pub fn read_config() -> Result<KeyboardConfig> {
     let deep_sleep = parse_power_deep_sleep(&power_text);
     let slow_sleep = parse_power_slow(&power_text);
 
-    let idle_text = device::console_query_text(
+    let backlight_text = device::console_query_text(
         &mut *port,
-        "backlight idle\r",
+        "backlight\r",
         |s| parse_lighting_idle(s).is_some() || is_error_or_usage_line(s),
         false,
     )?;
-    let lighting_idle = parse_lighting_idle(&idle_text);
+    let backlight = parse_backlight_config(&backlight_text);
+    let lighting_idle = parse_lighting_idle(&backlight_text);
 
     let battery_text = device::console_query_text(
         &mut *port,
@@ -1020,6 +1068,7 @@ pub fn read_config() -> Result<KeyboardConfig> {
         display_key_labels,
         display,
         logo,
+        backlight,
         deep_sleep,
         slow_sleep,
         lighting_idle,
@@ -1065,7 +1114,7 @@ pub fn set_display_slot(slot: u8) -> Result<DisplayConfig> {
     run_display_cmd(&format!("display slot {slot}\r"))
 }
 
-/// Sets the 16 × 12 dot-matrix display brightness level (`0..=4`).
+/// Sets the 16 × 12 dot-matrix display brightness level (`0..=10`).
 pub fn set_display_level(level: u8) -> Result<DisplayConfig> {
     if level > DISPLAY_MAX_LEVEL {
         return Err(Error::Protocol(format!("display brightness {level} is outside 0..={DISPLAY_MAX_LEVEL}")));
@@ -1116,12 +1165,37 @@ pub fn set_logo_mode(mode: LogoMode) -> Result<LogoConfig> {
     run_logo_cmd(&format!("logo mode {}\r", mode.as_u8()))
 }
 
-/// Sets the Esc logo LED brightness level (`0..=5`).
+/// Sets the Esc logo LED brightness level (`0..=10`).
 pub fn set_logo_level(level: u8) -> Result<LogoConfig> {
     if level > LOGO_MAX_LEVEL {
         return Err(Error::Protocol(format!("logo brightness {level} is outside 0..={LOGO_MAX_LEVEL}")));
     }
     run_logo_cmd(&format!("logo level {level}\r"))
+}
+
+fn run_backlight_cmd(cmd: &str) -> Result<BacklightConfig> {
+    let mut port = device::open_console()?;
+    let text = device::console_query_text(
+        &mut *port,
+        cmd,
+        |s| parse_backlight_config(s).is_some() || is_error_or_usage_line(s),
+        false,
+    )?;
+    parse_backlight_config(&text)
+        .ok_or_else(|| Error::Protocol("keyboard did not confirm key backlight setting change".into()))
+}
+
+/// Turns the key backlight on or off (`backlight on|off`).
+pub fn set_backlight_on(on: bool) -> Result<BacklightConfig> {
+    run_backlight_cmd(if on { "backlight on\r" } else { "backlight off\r" })
+}
+
+/// Sets the key backlight perceptual brightness level (`0..=10`).
+pub fn set_backlight_level(level: u8) -> Result<BacklightConfig> {
+    if level > BACKLIGHT_MAX_LEVEL {
+        return Err(Error::Protocol(format!("key backlight brightness {level} is outside 0..={BACKLIGHT_MAX_LEVEL}")));
+    }
+    run_backlight_cmd(&format!("backlight level {level}\r"))
 }
 
 /// Sets the Esc logo LED animation speed (`0..=4`, where `0` = fastest, `4` = slowest).
@@ -1539,9 +1613,14 @@ mod tests {
 
         // Legacy firmware with only labels does not match full DisplayConfig.
         assert_eq!(parse_display_config("display: on, labels on\r\n"), None);
-        // Out-of-range level/colour rejected.
+        // High perceptual level (10) accepted; out-of-range level (11) / colour (8) rejected.
         assert_eq!(
-            parse_display_config("display: on, slot 1 level 9 speed 2 colour 0, labels on (1 slot(s) in bank B)\r\n"),
+            parse_display_config("display: on, slot 1 level 10 speed 2 colour 0, labels on (1 slot(s) in bank B)\r\n")
+                .map(|d| d.level),
+            Some(10)
+        );
+        assert_eq!(
+            parse_display_config("display: on, slot 1 level 11 speed 2 colour 0, labels on (1 slot(s) in bank B)\r\n"),
             None
         );
         assert_eq!(
@@ -1557,6 +1636,18 @@ mod tests {
             parse_logo_config(rainbow),
             Some(LogoConfig { on: false, mode: LogoMode::Wave, level: 3, speed: 3, colour: ZoneColour::Rainbow })
         );
+
+        assert_eq!(
+            parse_backlight_config(
+                "backlight\r\nkeys: on, mode 1 level 7 speed 1 colour rainbow\r\nidle: dim=60s off=120s pct=25%\r\n"
+            ),
+            Some(BacklightConfig { on: true, level: 7 })
+        );
+        assert_eq!(
+            parse_backlight_config("keys: off, mode custom level 10 speed 0 colour 0\r\n"),
+            Some(BacklightConfig { on: false, level: 10 })
+        );
+        assert_eq!(parse_backlight_config("keys: on, mode 1 level 11 speed 1 colour 0\r\n"), None);
 
         let fixed = "logo: on, mode 5 level 5 speed 0 colour 2\r\n";
         assert_eq!(

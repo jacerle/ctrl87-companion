@@ -646,6 +646,14 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
                 state.toast(&format!("Failed to update Esc logo LEDs: {e}"));
             }
         }
+        UiEvent::BacklightSaved(res) => {
+            if let Err(Error::UsbPermission(_)) = &res {
+                state.show_usb_permission_banner();
+            }
+            if let Err(e) = state.config_view.on_backlight_saved(res) {
+                state.toast(&format!("Failed to update key backlight: {e}"));
+            }
+        }
         UiEvent::DeepSleepSaved(res) => {
             if let Err(Error::UsbPermission(_)) = &res {
                 state.show_usb_permission_banner();

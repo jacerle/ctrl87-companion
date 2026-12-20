@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use ctrl87_core::Error;
 use ctrl87_core::config::{
-    BatteryStatus, CrashLogStatus, DEEP_SLEEP_DEFAULT_SECS, DEEP_SLEEP_MAX_SECS, DEEP_SLEEP_MIN_SECS,
-    DISPLAY_MAX_LEVEL, DeepSleep, DisplayConfig, IDLE_DIM_DEFAULT_SECS, IDLE_DIM_PCT_DEFAULT, IDLE_DIM_PCT_MAX,
-    IDLE_DIM_PCT_MIN, IDLE_OFF_DEFAULT_SECS, KeyboardConfig, LOGO_MAX_LEVEL, LightingIdleConfig, LogoConfig, LogoMode,
-    SlowSleepMode, WirelessStatus, ZoneColour,
+    BACKLIGHT_MAX_LEVEL, BacklightConfig, BatteryStatus, CrashLogStatus, DEEP_SLEEP_DEFAULT_SECS, DEEP_SLEEP_MAX_SECS,
+    DEEP_SLEEP_MIN_SECS, DISPLAY_MAX_LEVEL, DeepSleep, DisplayConfig, IDLE_DIM_DEFAULT_SECS, IDLE_DIM_PCT_DEFAULT,
+    IDLE_DIM_PCT_MAX, IDLE_DIM_PCT_MIN, IDLE_OFF_DEFAULT_SECS, KeyboardConfig, LOGO_MAX_LEVEL, LightingIdleConfig,
+    LogoConfig, LogoMode, SlowSleepMode, WirelessStatus, ZoneColour,
 };
 use ctrl87_core::device::DeviceState;
 use ctrl87_core::key_layout::PRESET_COLOURS;
@@ -20,21 +20,60 @@ use libadwaita::prelude::*;
 
 use crate::logic::{
     ConfigControlsState, ConfigRememberedValues, ConfigViewState, DEEP_SLEEP_SUBTITLE, DISPLAY_LABELS_SUBTITLE,
-    SPEED_LABELS, WIRELESS_OUTPUT_LABELS, combo_to_wireless_output, ui_speed_to_firmware,
+    SPEED_LABELS, WIRELESS_OUTPUT_LABELS, combo_to_wireless_output, format_brightness_level, ui_speed_to_firmware,
 };
 use crate::worker::{self, UiEvent};
 
 const SPIN_DEBOUNCE: Duration = Duration::from_millis(250);
-const SPIN_COUNT: usize = 6;
+const SPIN_COUNT: usize = 7;
 
 #[derive(Clone, Copy)]
 enum SpinKind {
     DisplayLevel = 0,
     LogoLevel = 1,
-    DeepSleepTimeout = 2,
-    LightingDimSecs = 3,
-    LightingDimPct = 4,
-    LightingOffSecs = 5,
+    BacklightLevel = 2,
+    DeepSleepTimeout = 3,
+    LightingDimSecs = 4,
+    LightingDimPct = 5,
+    LightingOffSecs = 6,
+}
+
+/// Builds an Adwaita `ActionRow` containing a stepped horizontal `GtkScale` (`0..=max_level`) with bottom tick marks
+/// and a fixed-width numeric readout (`"Off"`, `"1"`..`"10"`).
+fn build_brightness_slider_row(
+    title: &str,
+    subtitle: &str,
+    initial: u8,
+    max_level: u8,
+) -> (adw::ActionRow, gtk4::Scale, gtk4::Label) {
+    let adj = gtk4::Adjustment::new(f64::from(initial), 0.0, f64::from(max_level), 1.0, 2.0, 0.0);
+    let scale = gtk4::Scale::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .adjustment(&adj)
+        .digits(0)
+        .round_digits(0)
+        .draw_value(false)
+        .width_request(180)
+        .valign(gtk4::Align::Center)
+        .build();
+    for step in 0..=max_level {
+        scale.add_mark(f64::from(step), gtk4::PositionType::Bottom, None);
+    }
+    let value_label = gtk4::Label::builder()
+        .label(format_brightness_level(initial))
+        .width_chars(3)
+        .xalign(1.0)
+        .css_classes(["dim-label", "numeric"])
+        .valign(gtk4::Align::Center)
+        .build();
+    let suffix =
+        gtk4::Box::builder().orientation(gtk4::Orientation::Horizontal).spacing(8).valign(gtk4::Align::Center).build();
+    suffix.append(&scale);
+    suffix.append(&value_label);
+
+    let row = adw::ActionRow::builder().title(title).subtitle(subtitle).sensitive(false).build();
+    row.add_suffix(&suffix);
+    (row, scale, value_label)
 }
 
 /// Controller and widget handles for the **Configuration** tab.
@@ -68,7 +107,9 @@ pub struct ConfigView {
     // Display (Issue #2)
     display_on_row: adw::SwitchRow,
     display_slot_combo: adw::ComboRow,
-    display_level_spin: adw::SpinRow,
+    display_level_row: adw::ActionRow,
+    display_level_scale: gtk4::Scale,
+    display_level_label: gtk4::Label,
     display_speed_combo: adw::ComboRow,
     display_rainbow_row: adw::SwitchRow,
     display_colour_combo: adw::ComboRow,
@@ -77,12 +118,18 @@ pub struct ConfigView {
     // Esc Logo LEDs (Issue #3)
     logo_on_row: adw::SwitchRow,
     logo_mode_combo: adw::ComboRow,
-    logo_level_spin: adw::SpinRow,
+    logo_level_row: adw::ActionRow,
+    logo_level_scale: gtk4::Scale,
+    logo_level_label: gtk4::Label,
     logo_speed_combo: adw::ComboRow,
     logo_rainbow_row: adw::SwitchRow,
     logo_colour_combo: adw::ComboRow,
 
-    // Per-Key Backlight (Issue #5)
+    // Key Backlight (Issue #5)
+    backlight_on_row: adw::SwitchRow,
+    backlight_level_row: adw::ActionRow,
+    backlight_level_scale: gtk4::Scale,
+    backlight_level_label: gtk4::Label,
     per_key_row: adw::ActionRow,
 
     // Power & Sleep (Issue #4)
@@ -183,15 +230,12 @@ impl ConfigView {
             .model(&gtk4::StringList::new(&["Off (Blank)"]))
             .sensitive(false)
             .build();
-        let display_level_adj = gtk4::Adjustment::new(2.0, 0.0, f64::from(DISPLAY_MAX_LEVEL), 1.0, 1.0, 0.0);
-        let display_level_spin = adw::SpinRow::builder()
-            .title("Brightness")
-            .subtitle("Display LED brightness (0–4)")
-            .adjustment(&display_level_adj)
-            .snap_to_ticks(true)
-            .numeric(true)
-            .sensitive(false)
-            .build();
+        let (display_level_row, display_level_scale, display_level_label) = build_brightness_slider_row(
+            "Brightness",
+            "Perceptual display brightness (Off, 1–10); also dims status popups",
+            8,
+            DISPLAY_MAX_LEVEL,
+        );
         let display_speed_combo = adw::ComboRow::builder()
             .title("Animation Speed")
             .subtitle("Global playback speed multiplier (ignored by typing-reactive animations)")
@@ -218,7 +262,7 @@ impl ConfigView {
         let display_group = adw::PreferencesGroup::builder().title("Display").build();
         display_group.add(&display_on_row);
         display_group.add(&display_slot_combo);
-        display_group.add(&display_level_spin);
+        display_group.add(&display_level_row);
         display_group.add(&display_speed_combo);
         display_group.add(&display_rainbow_row);
         display_group.add(&display_colour_combo);
@@ -232,15 +276,8 @@ impl ConfigView {
             .build();
         let logo_mode_combo =
             adw::ComboRow::builder().title("Effect").model(&logo_mode_model()).sensitive(false).build();
-        let logo_level_adj = gtk4::Adjustment::new(3.0, 0.0, f64::from(LOGO_MAX_LEVEL), 1.0, 1.0, 0.0);
-        let logo_level_spin = adw::SpinRow::builder()
-            .title("Brightness")
-            .subtitle("Esc logo LED brightness (0–5)")
-            .adjustment(&logo_level_adj)
-            .snap_to_ticks(true)
-            .numeric(true)
-            .sensitive(false)
-            .build();
+        let (logo_level_row, logo_level_scale, logo_level_label) =
+            build_brightness_slider_row("Brightness", "Perceptual Esc logo brightness (Off, 1–10)", 7, LOGO_MAX_LEVEL);
         let logo_speed_combo = adw::ComboRow::builder()
             .title("Speed")
             .model(&gtk4::StringList::new(&SPEED_LABELS))
@@ -253,12 +290,23 @@ impl ConfigView {
         let logo_group = adw::PreferencesGroup::builder().title("Esc Logo LEDs").build();
         logo_group.add(&logo_on_row);
         logo_group.add(&logo_mode_combo);
-        logo_group.add(&logo_level_spin);
+        logo_group.add(&logo_level_row);
         logo_group.add(&logo_speed_combo);
         logo_group.add(&logo_rainbow_row);
         logo_group.add(&logo_colour_combo);
 
         // --- Backlight group (Issue #5) ---
+        let backlight_on_row = adw::SwitchRow::builder()
+            .title("Key Backlight")
+            .subtitle("Turn per-key RGB backlighting on or off")
+            .sensitive(false)
+            .build();
+        let (backlight_level_row, backlight_level_scale, backlight_level_label) = build_brightness_slider_row(
+            "Brightness",
+            "Perceptual key backlight brightness (Off, 1–10)",
+            7,
+            BACKLIGHT_MAX_LEVEL,
+        );
         let per_key_row = adw::ActionRow::builder()
             .title("Per-Key Static Colours")
             .subtitle("Edit and save custom per-key RGB colours")
@@ -267,6 +315,8 @@ impl ConfigView {
             .build();
         per_key_row.add_suffix(&gtk4::Image::from_icon_name("go-next-symbolic"));
         let backlight_group = adw::PreferencesGroup::builder().title("Backlight").build();
+        backlight_group.add(&backlight_on_row);
+        backlight_group.add(&backlight_level_row);
         backlight_group.add(&per_key_row);
 
         // --- Power & Sleep group (Issue #4) ---
@@ -429,17 +479,25 @@ impl ConfigView {
             pair_bt_btns,
             display_on_row,
             display_slot_combo,
-            display_level_spin,
+            display_level_row,
+            display_level_scale,
+            display_level_label,
             display_speed_combo,
             display_rainbow_row,
             display_colour_combo,
             display_labels_row,
             logo_on_row,
             logo_mode_combo,
-            logo_level_spin,
+            logo_level_row,
+            logo_level_scale,
+            logo_level_label,
             logo_speed_combo,
             logo_rainbow_row,
             logo_colour_combo,
+            backlight_on_row,
+            backlight_level_row,
+            backlight_level_scale,
+            backlight_level_label,
             per_key_row,
             deep_sleep_switch,
             deep_sleep_timeout_spin,
@@ -554,6 +612,16 @@ impl ConfigView {
                     rem.logo_colour = c;
                     self.remembered.set(rem);
                 }
+            }
+        });
+        result
+    }
+
+    /// Applies the result of any key `backlight` power or brightness mutation.
+    pub fn on_backlight_saved(&self, result: Result<BacklightConfig, Error>) -> Result<BacklightConfig, Error> {
+        self.finish_live_write(|config| {
+            if let Ok(bl) = &result {
+                config.backlight = Some(*bl);
             }
         });
         result
@@ -1018,12 +1086,13 @@ impl ConfigView {
 
         // --- Display Brightness (debounced) ---
         let this = Rc::clone(self);
-        self.display_level_spin.connect_value_notify(move |spin| {
+        self.display_level_scale.connect_value_changed(move |scale| {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let level = (scale.value().round() as u8).min(DISPLAY_MAX_LEVEL);
+            this.display_level_label.set_label(&format_brightness_level(level));
             if this.updating_controls.get() || this.global_busy.get() {
                 return;
             }
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let level = (spin.value().round() as u8).min(DISPLAY_MAX_LEVEL);
             this.schedule_debounced(SpinKind::DisplayLevel, move |v| {
                 let same = matches!(
                     &*v.state.borrow(),
@@ -1186,12 +1255,13 @@ impl ConfigView {
 
         // --- Esc Logo Brightness (debounced) ---
         let this = Rc::clone(self);
-        self.logo_level_spin.connect_value_notify(move |spin| {
+        self.logo_level_scale.connect_value_changed(move |scale| {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let level = (scale.value().round() as u8).min(LOGO_MAX_LEVEL);
+            this.logo_level_label.set_label(&format_brightness_level(level));
             if this.updating_controls.get() || this.global_busy.get() {
                 return;
             }
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let level = (spin.value().round() as u8).min(LOGO_MAX_LEVEL);
             this.schedule_debounced(SpinKind::LogoLevel, move |v| {
                 let same = matches!(
                     &*v.state.borrow(),
@@ -1285,6 +1355,54 @@ impl ConfigView {
 
         // --- Per-Key Static Colours entry ---
         let this = Rc::clone(self);
+        // --- Key Backlight On/Off ---
+        let this_bl_on = Rc::clone(self);
+        self.backlight_on_row.connect_active_notify(move |row| {
+            if this_bl_on.updating_controls.get() {
+                return;
+            }
+            let on = row.is_active();
+            let same = matches!(
+                &*this_bl_on.state.borrow(),
+                ConfigViewState::Ready { config: KeyboardConfig { backlight: Some(bl), .. }, .. } if bl.on == on
+            );
+            if !same
+                && this_bl_on.begin_live_write(true, |cfg| {
+                    if let Some(bl) = &mut cfg.backlight {
+                        bl.on = on;
+                    }
+                })
+            {
+                worker::spawn_set_backlight_on(this_bl_on.tx.clone(), on);
+            }
+        });
+
+        // --- Key Backlight Brightness (debounced) ---
+        let this_bl_lvl = Rc::clone(self);
+        self.backlight_level_scale.connect_value_changed(move |scale| {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let level = (scale.value().round() as u8).min(BACKLIGHT_MAX_LEVEL);
+            this_bl_lvl.backlight_level_label.set_label(&format_brightness_level(level));
+            if this_bl_lvl.updating_controls.get() || this_bl_lvl.global_busy.get() {
+                return;
+            }
+            this_bl_lvl.schedule_debounced(SpinKind::BacklightLevel, move |v| {
+                let same = matches!(
+                    &*v.state.borrow(),
+                    ConfigViewState::Ready { config: KeyboardConfig { backlight: Some(bl), .. }, .. } if bl.level == level
+                );
+                if !same
+                    && v.begin_live_write(false, |cfg| {
+                        if let Some(bl) = &mut cfg.backlight {
+                            bl.level = level;
+                        }
+                    })
+                {
+                    worker::spawn_set_backlight_level(v.tx.clone(), level);
+                }
+            });
+        });
+
         self.per_key_row.connect_activated(move |_| {
             if let Some(cb) = this.on_open_per_key.borrow().as_ref() {
                 cb();
@@ -1578,11 +1696,12 @@ impl ConfigView {
         if self.display_slot_combo.selected() != slot_sel {
             self.display_slot_combo.set_selected(slot_sel);
         }
-        self.display_level_spin.set_sensitive(controls.display_details_sensitive);
-        if !spin_active[SpinKind::DisplayLevel as usize]
-            && (self.display_level_spin.value() - f64::from(controls.display_level)).abs() > f64::EPSILON
-        {
-            self.display_level_spin.set_value(f64::from(controls.display_level));
+        self.display_level_row.set_sensitive(controls.display_details_sensitive);
+        if !spin_active[SpinKind::DisplayLevel as usize] {
+            if (self.display_level_scale.value() - f64::from(controls.display_level)).abs() > f64::EPSILON {
+                self.display_level_scale.set_value(f64::from(controls.display_level));
+            }
+            self.display_level_label.set_label(&format_brightness_level(controls.display_level));
         }
         self.display_speed_combo.set_sensitive(controls.display_details_sensitive);
         if self.display_speed_combo.selected() != controls.display_speed_ui {
@@ -1612,11 +1731,12 @@ impl ConfigView {
         if self.logo_mode_combo.selected() != controls.logo_mode_index {
             self.logo_mode_combo.set_selected(controls.logo_mode_index);
         }
-        self.logo_level_spin.set_sensitive(controls.logo_mode_sensitive);
-        if !spin_active[SpinKind::LogoLevel as usize]
-            && (self.logo_level_spin.value() - f64::from(controls.logo_level)).abs() > f64::EPSILON
-        {
-            self.logo_level_spin.set_value(f64::from(controls.logo_level));
+        self.logo_level_row.set_sensitive(controls.logo_mode_sensitive);
+        if !spin_active[SpinKind::LogoLevel as usize] {
+            if (self.logo_level_scale.value() - f64::from(controls.logo_level)).abs() > f64::EPSILON {
+                self.logo_level_scale.set_value(f64::from(controls.logo_level));
+            }
+            self.logo_level_label.set_label(&format_brightness_level(controls.logo_level));
         }
         self.logo_speed_combo.set_sensitive(controls.logo_speed_sensitive);
         if self.logo_speed_combo.selected() != controls.logo_speed_ui {
@@ -1631,7 +1751,19 @@ impl ConfigView {
             self.logo_colour_combo.set_selected(controls.logo_colour_index);
         }
 
-        // Per-Key Backlight
+        // Key Backlight
+        self.backlight_on_row.set_subtitle(controls.backlight_on_subtitle);
+        self.backlight_on_row.set_sensitive(controls.backlight_on_sensitive);
+        if self.backlight_on_row.is_active() != controls.backlight_on_active {
+            self.backlight_on_row.set_active(controls.backlight_on_active);
+        }
+        self.backlight_level_row.set_sensitive(controls.backlight_level_sensitive);
+        if !spin_active[SpinKind::BacklightLevel as usize] {
+            if (self.backlight_level_scale.value() - f64::from(controls.backlight_level)).abs() > f64::EPSILON {
+                self.backlight_level_scale.set_value(f64::from(controls.backlight_level));
+            }
+            self.backlight_level_label.set_label(&format_brightness_level(controls.backlight_level));
+        }
         self.per_key_row.set_sensitive(controls.per_key_sensitive);
 
         // Power & Sleep

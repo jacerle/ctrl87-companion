@@ -3,6 +3,13 @@
 All notable user-facing changes to Ctrl87 Flasher are documented here.
 Each release section (`## [vX.Y.Z]`) is published automatically as the GitHub Release notes.
 
+## [v1.7.0] - 2026-12-22
+
+### Highlights
+
+- **Wireless Live Configuration over 2.4 GHz Dongle:** Connect to a paired CTRL87 running firmware `v1.1.0+` through the unmodified stock 2.4 GHz dongle (`36b0:2002`) using the new `AA C0` vendor HID console tunnel. Live Configuration (display, backlight, logo, per-key RGB, power/sleep, battery, wireless status) and Firmware & Diagnostics now work wirelessly with no USB cable attached; flashing and ROM loader access remain USB-only with an informational banner.
+- **Dongle `udev` Rule:** Added `hidraw` `uaccess` permission for the 2.4 GHz dongle (`36b0:2002`) to `70-ctrl87-flasher.rules`.
+
 ## [v1.6.1] - 2026-12-20
 
 ### Highlights

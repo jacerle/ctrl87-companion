@@ -408,45 +408,52 @@ impl DongleConsole {
 
     fn query(&self, cmd: &str, timeout: Duration, early_stop: impl Fn(&str) -> bool) -> Result<String> {
         let deadline = Instant::now() + timeout;
-        let chunks = encode_rf_cmd_chunks(cmd);
-        let last_idx = chunks.len() - 1;
-
-        for (idx, report) in chunks[..last_idx].iter().enumerate() {
-            let expected_seq = u8::try_from(idx & 0xFF).unwrap_or(0);
-            let got =
-                self.write_and_wait(report, deadline, |pkt| pkt[2] == expected_seq && (pkt[3] & RF_FLAG_ACK) != 0)?;
-            if got.is_none() {
-                return Ok(String::new());
-            }
-        }
-
-        let Some(first) =
-            self.write_and_wait(&chunks[last_idx], deadline, |pkt| pkt[2] == 0 && (pkt[3] & RF_FLAG_ACK) == 0)?
-        else {
-            return Ok(String::new());
-        };
-
-        let mut text = Vec::new();
-        let mut cur = first;
-        let mut seq: u8 = 0;
-        loop {
-            let fl = cur[3];
-            let n = ((fl & RF_LEN_MASK) as usize).min(RF_PAYLOAD_MAX);
-            text.extend_from_slice(&cur[4..4 + n]);
-            if (fl & RF_FLAG_END) != 0 || early_stop(&String::from_utf8_lossy(&text)) {
-                break;
-            }
-            seq = seq.wrapping_add(1);
-            let pull = encode_rf_pull(seq);
-            let Some(next) =
-                self.write_and_wait(&pull, deadline, |pkt| pkt[2] == seq && (pkt[3] & RF_FLAG_ACK) == 0)?
-            else {
-                break;
-            };
-            cur = next;
-        }
-        Ok(String::from_utf8_lossy(&text).into_owned())
+        query_rf_with(cmd, early_stop, |report, accept| self.write_and_wait(report, deadline, accept))
     }
+}
+
+fn query_rf_with<F>(cmd: &str, early_stop: impl Fn(&str) -> bool, mut exchange: F) -> Result<String>
+where
+    F: FnMut(
+        &[u8; DONGLE_REPORT_LEN + 1],
+        &mut dyn FnMut(&[u8; DONGLE_REPORT_LEN]) -> bool,
+    ) -> Result<Option<[u8; DONGLE_REPORT_LEN]>>,
+{
+    let chunks = encode_rf_cmd_chunks(cmd);
+    let last_idx = chunks.len() - 1;
+
+    for (idx, report) in chunks[..last_idx].iter().enumerate() {
+        let expected_seq = u8::try_from(idx & 0xFF).unwrap_or(0);
+        let mut accept = |pkt: &[u8; DONGLE_REPORT_LEN]| pkt[2] == expected_seq && (pkt[3] & RF_FLAG_ACK) != 0;
+        if exchange(report, &mut accept)?.is_none() {
+            return Ok(String::new());
+        }
+    }
+
+    let mut accept_first = |pkt: &[u8; DONGLE_REPORT_LEN]| pkt[2] == 0 && (pkt[3] & RF_FLAG_ACK) == 0;
+    let Some(first) = exchange(&chunks[last_idx], &mut accept_first)? else {
+        return Ok(String::new());
+    };
+
+    let mut text = Vec::new();
+    let mut cur = first;
+    let mut seq: u8 = 0;
+    loop {
+        let fl = cur[3];
+        let n = ((fl & RF_LEN_MASK) as usize).min(RF_PAYLOAD_MAX);
+        text.extend_from_slice(&cur[4..4 + n]);
+        if (fl & RF_FLAG_END) != 0 || early_stop(&String::from_utf8_lossy(&text)) {
+            break;
+        }
+        seq = seq.wrapping_add(1);
+        let pull = encode_rf_pull(seq);
+        let mut accept_next = |pkt: &[u8; DONGLE_REPORT_LEN]| pkt[2] == seq && (pkt[3] & RF_FLAG_ACK) == 0;
+        let Some(next) = exchange(&pull, &mut accept_next)? else {
+            break;
+        };
+        cur = next;
+    }
+    Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
 fn open_serial_console() -> Result<Box<dyn serialport::SerialPort>> {
@@ -610,5 +617,50 @@ mod tests {
 
         let pull = encode_rf_pull(3);
         assert_eq!(&pull[1..5], &[RF_VENDOR_MAGIC, RF_CMD_TUNNEL, 3, RF_FLAG_ACK]);
+    }
+
+    #[test]
+    fn rf_tunnel_reassembles_multi_chunk_display_reply_and_ignores_aa_d0() {
+        let full = "display: on, slot 1 level 2 speed 2 colour 0, labels on (5 slot(s) in bank B)\r\n";
+        let chunks: Vec<&[u8]> = full.as_bytes().chunks(RF_PAYLOAD_MAX).collect();
+        assert_eq!(chunks.len(), 3);
+
+        let mut sent_seqs = Vec::new();
+        let reply = query_rf_with(
+            "display colour 0\r",
+            |_| false,
+            |report, accept| {
+                let seq = report[3];
+                let is_pull = (report[4] & RF_FLAG_ACK) != 0;
+                sent_seqs.push((seq, is_pull));
+
+                // Simulate an unsolicited AA D0 status report before the actual chunk.
+                let mut d0 = [0u8; DONGLE_REPORT_LEN];
+                d0[0] = RF_VENDOR_MAGIC;
+                d0[1] = 0xD0;
+                assert!(!(d0[0] == RF_VENDOR_MAGIC && d0[1] == RF_CMD_TUNNEL && accept(&d0)));
+
+                let idx = usize::from(seq);
+                let slice = chunks[idx];
+                let mut pkt = [0u8; DONGLE_REPORT_LEN];
+                pkt[0] = RF_VENDOR_MAGIC;
+                pkt[1] = RF_CMD_TUNNEL;
+                pkt[2] = seq;
+                let mut fl = u8::try_from(slice.len()).unwrap();
+                if idx + 1 == chunks.len() {
+                    fl |= RF_FLAG_END;
+                }
+                pkt[3] = fl;
+                pkt[4..4 + slice.len()].copy_from_slice(slice);
+                assert!(accept(&pkt));
+                Ok(Some(pkt))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(reply, full);
+        assert_eq!(sent_seqs, vec![(0, false), (1, true), (2, true)]);
+        let parsed = crate::config::parse_display_config(&reply).unwrap();
+        assert_eq!(parsed.slot_count, 5);
     }
 }

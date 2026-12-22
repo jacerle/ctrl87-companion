@@ -17,3 +17,12 @@ RUSTFLAGS="-D warnings" "${SCRIPT_DIR}/cargo.sh" clippy --locked --workspace --a
 if command -v appstreamcli >/dev/null 2>&1; then
     appstreamcli validate --no-net "${REPO_ROOT}/crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Flasher.metainfo.xml"
 fi
+
+# Verify workspace version, top AppStream <release>, and top CHANGELOG.md heading stay in sync.
+_pkg_ver="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${REPO_ROOT}/Cargo.toml" | head -n1)"
+_meta_ver="$(sed -n 's/.*<release version="\([^"]*\)".*/\1/p' "${REPO_ROOT}/crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Flasher.metainfo.xml" | head -n1)"
+_log_ver="$(sed -n 's/^## \[v\([^]]*\)\].*/\1/p' "${REPO_ROOT}/CHANGELOG.md" | head -n1)"
+if [[ -z "${_pkg_ver}" || "${_pkg_ver}" != "${_meta_ver}" || "${_pkg_ver}" != "${_log_ver}" ]]; then
+    echo "error: version mismatch: Cargo.toml=${_pkg_ver}, metainfo.xml=${_meta_ver}, CHANGELOG.md=${_log_ver}" >&2
+    exit 1
+fi

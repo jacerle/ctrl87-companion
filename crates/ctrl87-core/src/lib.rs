@@ -35,6 +35,7 @@ pub mod mock;
 pub mod ops;
 pub mod profile;
 pub mod releases;
+pub mod spectrum;
 pub mod stage;
 pub mod udev;
 pub mod write;

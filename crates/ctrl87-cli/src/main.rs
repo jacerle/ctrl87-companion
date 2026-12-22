@@ -19,6 +19,7 @@ use ctrl87_core::config::{
 use ctrl87_core::flashmap::{self, BANK_A_IMAGE, BANK_B, Bank, FLASH_SIZE};
 use ctrl87_core::profile::Ctrl87;
 use ctrl87_core::releases::{self, DEFAULT_REPO, GitHubReleases, ReleaseSource};
+use ctrl87_core::spectrum::{self, SpectrumConfig, SpectrumStyle, SpectrumTransportMode};
 use ctrl87_core::stage::{self, BootxZip, Cache, Container, NationalChipDownload, StageSource};
 use ctrl87_core::write::{self, WritePlan};
 use ctrl87_core::{device, ops, udev};
@@ -212,6 +213,30 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Stream a live 16-band system audio spectrum analyzer to the CTRL87 dot-matrix display.
+    Spectrum {
+        /// Bar palette style (`vu`, `synth`, or `theme`).
+        #[arg(long, value_enum, default_value_t = CliSpectrumStyle::Vu)]
+        style: CliSpectrumStyle,
+        /// Keyboard link (`auto`, `usb`, or `wireless`).
+        #[arg(long, value_enum, default_value_t = CliSpectrumTransport::Auto)]
+        transport: CliSpectrumTransport,
+        /// Target update rate in Hz (`5..=50`).
+        #[arg(long, default_value_t = 30)]
+        fps: u8,
+        /// Sensitivity multiplier.
+        #[arg(long, default_value_t = 1.0)]
+        gain: f32,
+        /// Noise floor in dBFS.
+        #[arg(long, default_value_t = -54.0)]
+        floor_db: f32,
+        /// PulseAudio/PipeWire capture device (default: `@DEFAULT_MONITOR@`).
+        #[arg(long)]
+        device: Option<String>,
+        /// Immediately clear the spectrum overlay and exit (returns to active Bank B slot).
+        #[arg(long)]
+        off: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -336,6 +361,40 @@ enum CliEncoding {
     Rgb565,
     Rgb888,
     Mono,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliSpectrumStyle {
+    Vu,
+    Theme,
+    Synth,
+}
+
+impl From<CliSpectrumStyle> for SpectrumStyle {
+    fn from(value: CliSpectrumStyle) -> Self {
+        match value {
+            CliSpectrumStyle::Vu => Self::Vu,
+            CliSpectrumStyle::Theme => Self::Theme,
+            CliSpectrumStyle::Synth => Self::Synth,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliSpectrumTransport {
+    Auto,
+    Usb,
+    Wireless,
+}
+
+impl From<CliSpectrumTransport> for SpectrumTransportMode {
+    fn from(value: CliSpectrumTransport) -> Self {
+        match value {
+            CliSpectrumTransport::Auto => Self::Auto,
+            CliSpectrumTransport::Usb => Self::Usb,
+            CliSpectrumTransport::Wireless => Self::Wireless,
+        }
+    }
 }
 
 impl From<CliEncoding> for SlotEncoding {
@@ -562,6 +621,15 @@ fn main() -> ExitCode {
         Command::Wireless { action } => wireless_cmd(action.unwrap_or(WirelessCommand::Status)),
         Command::Crash { clear } => crash_cmd(clear),
         Command::Keymap { reset, yes } => keymap_cmd(reset, yes),
+        Command::Spectrum { style, transport, fps, gain, floor_db, device, off } => {
+            if off {
+                spectrum::clear_spectrum(transport.into()).map_err(Into::into)
+            } else {
+                let cfg =
+                    SpectrumConfig { style: style.into(), transport: transport.into(), fps, gain, floor_db, device };
+                spectrum::run_spectrum(&cfg, &CancelToken::new()).map_err(Into::into)
+            }
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

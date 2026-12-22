@@ -40,8 +40,8 @@ const VENDOR_REPORT_DESCRIPTOR: [u8; 34] = [
 const VENDOR_ENTER_LOADER: u8 = 0xF0;
 const VENDOR_REPORT_LEN: usize = 64;
 const DONGLE_HID_INTERFACE: i32 = 1;
-const DONGLE_REPORT_LEN: usize = 32;
-const RF_VENDOR_MAGIC: u8 = 0xAA;
+pub(crate) const DONGLE_REPORT_LEN: usize = 32;
+pub(crate) const RF_VENDOR_MAGIC: u8 = 0xAA;
 const RF_CMD_TUNNEL: u8 = 0xC0;
 const RF_PAYLOAD_MAX: usize = 28;
 const RF_LEN_MASK: u8 = 0x1F;
@@ -308,6 +308,13 @@ pub(crate) struct DongleConsole {
     dev: hidapi::HidDevice,
 }
 
+impl DongleConsole {
+    pub(crate) fn write_raw(&self, report: &[u8]) -> Result<()> {
+        self.dev.write(report).map_err(|e| hid_dongle("writing 2.4 GHz dongle report", e))?;
+        Ok(())
+    }
+}
+
 fn hid_dongle(what: &str, e: hidapi::HidError) -> Error {
     match e {
         hidapi::HidError::IoError { error } if error.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -317,7 +324,7 @@ fn hid_dongle(what: &str, e: hidapi::HidError) -> Error {
     }
 }
 
-fn open_dongle_console() -> Result<DongleConsole> {
+pub(crate) fn open_dongle_console() -> Result<DongleConsole> {
     let api = hidapi::HidApi::new().map_err(|e| hid_dongle("HID", e))?;
     let found: Vec<_> = api
         .device_list()
@@ -456,7 +463,7 @@ where
     Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
-fn open_serial_console() -> Result<Box<dyn serialport::SerialPort>> {
+pub(crate) fn open_serial_console() -> Result<Box<dyn serialport::SerialPort>> {
     let port = console_port()?;
     serialport::new(&port, 115_200).timeout(Duration::from_millis(100)).open().map_err(|e| match e.kind {
         serialport::ErrorKind::Io(std::io::ErrorKind::PermissionDenied) => {

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.ctrl87-spectrum" path="/org/gnome/shell/extensions/ctrl87-spectrum/">
+    <key name="enabled" type="b">
+      <default>false</default>
+      <summary>Enable live audio spectrum streaming</summary>
+    </key>
+    <key name="style" type="s">
+      <default>'vu'</default>
+      <summary>Bar palette style (vu, synth, theme)</summary>
+    </key>
+    <key name="transport" type="s">
+      <default>'auto'</default>
+      <summary>Keyboard transport (auto, usb, wireless)</summary>
+    </key>
+    <key name="binary-path" type="s">
+      <default>''</default>
+      <summary>Optional explicit path to the ctrl87 CLI binary (empty = ~/.local/bin/ctrl87 or PATH)</summary>
+    </key>
+  </schema>
+</schemalist>

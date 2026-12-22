@@ -18,6 +18,20 @@ if command -v appstreamcli >/dev/null 2>&1; then
     appstreamcli validate --no-net "${REPO_ROOT}/crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Flasher.metainfo.xml"
 fi
 
+# Validate GNOME Shell Quick Settings extension artifacts (if present).
+_ext_dir="${REPO_ROOT}/gnome-extension/ctrl87-spectrum@jacerle.github.io"
+if [[ -d "${_ext_dir}" ]]; then
+    bash -n "${REPO_ROOT}/gnome-extension/install.sh"
+    python3 -m json.tool "${_ext_dir}/metadata.json" >/dev/null
+    if [[ -e "${_ext_dir}/schemas/gschemas.compiled" ]]; then
+        echo "error: remove generated ${_ext_dir}/schemas/gschemas.compiled from the source tree" >&2
+        exit 1
+    fi
+    if command -v glib-compile-schemas >/dev/null 2>&1; then
+        glib-compile-schemas --strict --dry-run "${_ext_dir}/schemas"
+    fi
+fi
+
 # Verify workspace version, top AppStream <release>, and top CHANGELOG.md heading stay in sync.
 _pkg_ver="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${REPO_ROOT}/Cargo.toml" | head -n1)"
 _meta_ver="$(sed -n 's/.*<release version="\([^"]*\)".*/\1/p' "${REPO_ROOT}/crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Flasher.metainfo.xml" | head -n1)"

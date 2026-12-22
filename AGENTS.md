@@ -4,4 +4,5 @@
 - **Checks:** Run `./scripts/check.sh` to run `fmt`, `clippy -D warnings`, tests, and AppStream validation across all crates.
 - **UI verification:** After GTK layout or CSS changes, run `./scripts/screenshot.sh --all` (or pass a page: `keyboard`, `flash`, `configuration`, `assets`) to validate CSS and capture offscreen light/dark screenshots (`target/screenshots/`).
 - **Firmware protocol:** When adding or changing live CDC-ACM console commands, LED/key indices, or flash-layout assumptions, read the sibling firmware sources in `../Ctrl87/ctrl87/firmware/src/app/` (and `docs/layout.md`).
+- **Transports & spectrum:** USB CDC-ACM + 2.4 GHz `AA C0`/`AA C1` hidraw live in `crates/ctrl87-core/src/device.rs`; live audio spectrum engine in `crates/ctrl87-core/src/spectrum.rs`; GNOME Shell Quick Settings extension in `gnome-extension/` (`install.sh`).
 - **Releases:** When cutting a new release `vX.Y.Z`, follow [docs/releasing.md](docs/releasing.md).

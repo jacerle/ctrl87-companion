@@ -23,6 +23,8 @@ use crate::{Error, Result};
 
 /// Vendor firmware's USB IDs.
 pub const VENDOR_IDS: (u16, u16) = (0x36B0, 0x2009);
+/// 2.4 GHz dongle's USB IDs (read/config-only over `AA C0`; never sent `0xF0` or flashed).
+pub const DONGLE_IDS: (u16, u16) = (0x36B0, 0x2002);
 /// Ctrl87 firmware's USB IDs (pid.codes test IDs, shared with other test devices; the product string tells them
 /// apart).
 pub const CTRL87_IDS: (u16, u16) = (0x1209, 0x0001);
@@ -37,6 +39,18 @@ const VENDOR_REPORT_DESCRIPTOR: [u8; 34] = [
 ];
 const VENDOR_ENTER_LOADER: u8 = 0xF0;
 const VENDOR_REPORT_LEN: usize = 64;
+const DONGLE_HID_INTERFACE: i32 = 1;
+const DONGLE_REPORT_LEN: usize = 32;
+const RF_VENDOR_MAGIC: u8 = 0xAA;
+const RF_CMD_TUNNEL: u8 = 0xC0;
+const RF_PAYLOAD_MAX: usize = 28;
+const RF_LEN_MASK: u8 = 0x1F;
+const RF_FLAG_END: u8 = 0x20;
+const RF_FLAG_RESET: u8 = 0x40;
+const RF_FLAG_ACK: u8 = 0x80;
+const DONGLE_DETECT_REPLY: Duration = Duration::from_millis(1500);
+const DONGLE_CONSOLE_REPLY: Duration = Duration::from_secs(4);
+const DONGLE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const LOADER_APPEARS: Duration = Duration::from_secs(5);
 pub(crate) const CONSOLE_REPLY: Duration = Duration::from_millis(1500);
 
@@ -54,8 +68,14 @@ pub enum DeviceState {
         /// The firmware version.
         version: String,
     },
-    /// Ctrl87 firmware, with its version as its console reports it (`M4 0.14 (RMK 0.9)`), if the console answered.
+    /// Ctrl87 firmware over USB, with its version as its console reports it (`M4 0.14 (RMK 0.9)`), if the console answered.
     Ctrl87 {
+        /// The firmware version.
+        version: Option<String>,
+    },
+    /// Ctrl87 firmware reachable wirelessly through the stock 2.4 GHz dongle (`36b0:2002`) via the `AA C0` tunnel.
+    /// Live configuration and diagnostics work; flashing and ROM loader access still require USB.
+    Ctrl87Dongle {
         /// The firmware version.
         version: Option<String>,
     },
@@ -70,6 +90,8 @@ impl fmt::Display for DeviceState {
             Self::Vendor { version } => write!(f, "vendor firmware {version}"),
             Self::Ctrl87 { version: Some(v) } => write!(f, "Ctrl87 firmware {v}"),
             Self::Ctrl87 { version: None } => f.write_str("Ctrl87 firmware"),
+            Self::Ctrl87Dongle { version: Some(v) } => write!(f, "Ctrl87 firmware {v} (2.4 GHz dongle)"),
+            Self::Ctrl87Dongle { version: None } => f.write_str("Ctrl87 firmware (2.4 GHz dongle)"),
             Self::InLoader => f.write_str("in loader mode"),
         }
     }
@@ -82,7 +104,13 @@ pub fn detect() -> Result<DeviceState> {
     let loaders = devices.iter().filter(|d| ids(d) == (xloader::VID, xloader::PID)).count();
     let vendor: Vec<_> = devices.iter().filter(|d| ids(d) == VENDOR_IDS).collect();
     let ours = devices.iter().filter(|d| ids(d) == CTRL87_IDS && is_ctrl87(d.product_string(), d.serial_number()));
+    let dongles = devices.iter().filter(|d| ids(d) == DONGLE_IDS).count();
     match (loaders, vendor.as_slice(), ours.count()) {
+        (0, [], 0) if dongles == 1 => match dongle_console_version() {
+            Ok(Some(version)) => Ok(DeviceState::Ctrl87Dongle { version: Some(version) }),
+            Err(e @ Error::UsbPermission(_)) => Err(e),
+            Ok(None) | Err(_) => Ok(DeviceState::NotFound),
+        },
         (0, [], 0) => Ok(DeviceState::NotFound),
         (1, [], 0) => Ok(DeviceState::InLoader),
         (0, [d], 0) => Ok(DeviceState::Vendor { version: bcd_version(d.device_version()) }),
@@ -103,10 +131,10 @@ pub fn detect() -> Result<DeviceState> {
 pub fn enter_loader(state: &DeviceState) -> Result<()> {
     match state {
         DeviceState::InLoader => return Ok(()),
-        DeviceState::NotFound => return Err(Error::ManualLoaderEntry),
+        DeviceState::NotFound | DeviceState::Ctrl87Dongle { .. } => return Err(Error::ManualLoaderEntry),
         DeviceState::Vendor { .. } => vendor_enter_loader()?,
         DeviceState::Ctrl87 { .. } => {
-            let mut port = open_console()?;
+            let mut port = open_serial_console()?;
             port.write_all(b"loader\r").map_err(|e| Error::Usb(format!("console: {e}")))?;
             // The firmware resets right away; a failed flush only means it is already gone.
             let _ = port.flush();
@@ -156,6 +184,7 @@ fn is_matching_device(d: &nusb::DeviceInfo) -> bool {
     let ids = (d.vendor_id(), d.product_id());
     ids == (xloader::VID, xloader::PID)
         || ids == VENDOR_IDS
+        || ids == DONGLE_IDS
         || (ids == CTRL87_IDS && is_ctrl87(d.product_string(), d.serial_number()))
 }
 
@@ -269,7 +298,158 @@ fn console_port() -> Result<String> {
     }
 }
 
-pub(crate) fn open_console() -> Result<Box<dyn serialport::SerialPort>> {
+/// Active console transport: either direct USB CDC-ACM or tunneled over the 2.4 GHz dongle's `AA C0` vendor HID channel.
+pub(crate) enum ConsoleTransport {
+    Serial(Box<dyn serialport::SerialPort>),
+    Dongle(DongleConsole),
+}
+
+pub(crate) struct DongleConsole {
+    dev: hidapi::HidDevice,
+}
+
+fn hid_dongle(what: &str, e: hidapi::HidError) -> Error {
+    match e {
+        hidapi::HidError::IoError { error } if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            Error::UsbPermission(format!("{:04x}:{:04x} (2.4 GHz dongle HID)", DONGLE_IDS.0, DONGLE_IDS.1))
+        }
+        e => Error::Usb(format!("{what}: {e}")),
+    }
+}
+
+fn open_dongle_console() -> Result<DongleConsole> {
+    let api = hidapi::HidApi::new().map_err(|e| hid_dongle("HID", e))?;
+    let found: Vec<_> = api
+        .device_list()
+        .filter(|d| (d.vendor_id(), d.product_id()) == DONGLE_IDS && d.interface_number() == DONGLE_HID_INTERFACE)
+        .collect();
+    let [info] = found.as_slice() else {
+        return Err(if found.is_empty() {
+            Error::Usb("2.4 GHz dongle HID interface is missing".into())
+        } else {
+            Error::SeveralDevices
+        });
+    };
+    let dev = info.open_device(&api).map_err(|e| hid_dongle("opening the 2.4 GHz dongle HID interface", e))?;
+    // Drain any stale unsolicited `AA D0` status reports sitting in the kernel hidraw queue.
+    let mut stale = [0u8; DONGLE_REPORT_LEN];
+    while matches!(dev.read_timeout(&mut stale, 0), Ok(n) if n > 0) {}
+    Ok(DongleConsole { dev })
+}
+
+fn encode_rf_cmd_chunks(cmd: &str) -> Vec<[u8; DONGLE_REPORT_LEN + 1]> {
+    let bytes = cmd.trim_end_matches(['\r', '\n']).as_bytes();
+    let mut chunks = Vec::new();
+    let total = bytes.len().div_ceil(RF_PAYLOAD_MAX).max(1);
+    for idx in 0..total {
+        let start = idx * RF_PAYLOAD_MAX;
+        let end = (start + RF_PAYLOAD_MAX).min(bytes.len());
+        let slice = &bytes[start..end];
+        let mut report = [0u8; DONGLE_REPORT_LEN + 1];
+        report[1] = RF_VENDOR_MAGIC;
+        report[2] = RF_CMD_TUNNEL;
+        report[3] = u8::try_from(idx & 0xFF).unwrap_or(0);
+        let mut fl = u8::try_from(slice.len()).unwrap_or(0) & RF_LEN_MASK;
+        if idx == 0 {
+            fl |= RF_FLAG_RESET;
+        }
+        if idx + 1 == total {
+            fl |= RF_FLAG_END;
+        }
+        report[4] = fl;
+        report[5..5 + slice.len()].copy_from_slice(slice);
+        chunks.push(report);
+    }
+    chunks
+}
+
+fn encode_rf_pull(seq: u8) -> [u8; DONGLE_REPORT_LEN + 1] {
+    let mut report = [0u8; DONGLE_REPORT_LEN + 1];
+    report[1] = RF_VENDOR_MAGIC;
+    report[2] = RF_CMD_TUNNEL;
+    report[3] = seq;
+    report[4] = RF_FLAG_ACK;
+    report
+}
+
+impl DongleConsole {
+    fn write_and_wait(
+        &self,
+        report: &[u8; DONGLE_REPORT_LEN + 1],
+        deadline: Instant,
+        mut accept: impl FnMut(&[u8; DONGLE_REPORT_LEN]) -> bool,
+    ) -> Result<Option<[u8; DONGLE_REPORT_LEN]>> {
+        let debug = std::env::var_os("CTRL87_DONGLE_DEBUG").is_some();
+        let mut buf = [0u8; DONGLE_REPORT_LEN];
+        while Instant::now() < deadline {
+            if debug {
+                eprintln!("[dongle] TX {:02x?}", &report[1..9]);
+            }
+            self.dev.write(report).map_err(|e| hid_dongle("dongle console write", e))?;
+            let retry_at = (Instant::now() + DONGLE_RETRY_INTERVAL).min(deadline);
+            while Instant::now() < retry_at {
+                let wait_ms = retry_at.saturating_duration_since(Instant::now()).as_millis().clamp(1, 50) as i32;
+                match self.dev.read_timeout(&mut buf, wait_ms) {
+                    Ok(n) if n >= 4 => {
+                        if debug {
+                            eprintln!("[dongle] RX ({n}B) {:02x?}", &buf[..n.min(12)]);
+                        }
+                        if buf[0] == RF_VENDOR_MAGIC && buf[1] == RF_CMD_TUNNEL && accept(&buf) {
+                            return Ok(Some(buf));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => return Err(hid_dongle("dongle console read", e)),
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn query(&self, cmd: &str, timeout: Duration, early_stop: impl Fn(&str) -> bool) -> Result<String> {
+        let deadline = Instant::now() + timeout;
+        let chunks = encode_rf_cmd_chunks(cmd);
+        let last_idx = chunks.len() - 1;
+
+        for (idx, report) in chunks[..last_idx].iter().enumerate() {
+            let expected_seq = u8::try_from(idx & 0xFF).unwrap_or(0);
+            let got =
+                self.write_and_wait(report, deadline, |pkt| pkt[2] == expected_seq && (pkt[3] & RF_FLAG_ACK) != 0)?;
+            if got.is_none() {
+                return Ok(String::new());
+            }
+        }
+
+        let Some(first) =
+            self.write_and_wait(&chunks[last_idx], deadline, |pkt| pkt[2] == 0 && (pkt[3] & RF_FLAG_ACK) == 0)?
+        else {
+            return Ok(String::new());
+        };
+
+        let mut text = Vec::new();
+        let mut cur = first;
+        let mut seq: u8 = 0;
+        loop {
+            let fl = cur[3];
+            let n = ((fl & RF_LEN_MASK) as usize).min(RF_PAYLOAD_MAX);
+            text.extend_from_slice(&cur[4..4 + n]);
+            if (fl & RF_FLAG_END) != 0 || early_stop(&String::from_utf8_lossy(&text)) {
+                break;
+            }
+            seq = seq.wrapping_add(1);
+            let pull = encode_rf_pull(seq);
+            let Some(next) =
+                self.write_and_wait(&pull, deadline, |pkt| pkt[2] == seq && (pkt[3] & RF_FLAG_ACK) == 0)?
+            else {
+                break;
+            };
+            cur = next;
+        }
+        Ok(String::from_utf8_lossy(&text).into_owned())
+    }
+}
+
+fn open_serial_console() -> Result<Box<dyn serialport::SerialPort>> {
     let port = console_port()?;
     serialport::new(&port, 115_200).timeout(Duration::from_millis(100)).open().map_err(|e| match e.kind {
         serialport::ErrorKind::Io(std::io::ErrorKind::PermissionDenied) => {
@@ -279,27 +459,43 @@ pub(crate) fn open_console() -> Result<Box<dyn serialport::SerialPort>> {
     })
 }
 
+pub(crate) fn open_console() -> Result<ConsoleTransport> {
+    match open_serial_console() {
+        Ok(port) => Ok(ConsoleTransport::Serial(port)),
+        Err(e @ (Error::UsbPermission(_) | Error::SeveralDevices)) => Err(e),
+        Err(_) => Ok(ConsoleTransport::Dongle(open_dongle_console()?)),
+    }
+}
+
 pub(crate) fn console_query<T>(
-    port: &mut dyn serialport::SerialPort,
+    port: &mut ConsoleTransport,
     cmd: &str,
     parse: impl Fn(&str) -> Option<T>,
 ) -> Result<Option<T>> {
-    let _ = port.clear(serialport::ClearBuffer::Input);
-    port.write_all(cmd.as_bytes()).map_err(|e| Error::Usb(format!("console: {e}")))?;
-    let deadline = Instant::now() + CONSOLE_REPLY;
-    let mut text = Vec::new();
-    let mut buf = [0u8; 512];
-    while Instant::now() < deadline {
-        match port.read(&mut buf) {
-            Ok(n) => text.extend_from_slice(&buf[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(e) => return Err(Error::Usb(format!("console: {e}"))),
+    match port {
+        ConsoleTransport::Serial(serial) => {
+            let _ = serial.clear(serialport::ClearBuffer::Input);
+            serial.write_all(cmd.as_bytes()).map_err(|e| Error::Usb(format!("console: {e}")))?;
+            let deadline = Instant::now() + CONSOLE_REPLY;
+            let mut text = Vec::new();
+            let mut buf = [0u8; 512];
+            while Instant::now() < deadline {
+                match serial.read(&mut buf) {
+                    Ok(n) => text.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                    Err(e) => return Err(Error::Usb(format!("console: {e}"))),
+                }
+                if let Some(v) = parse(&String::from_utf8_lossy(&text)) {
+                    return Ok(Some(v));
+                }
+            }
+            Ok(None)
         }
-        if let Some(v) = parse(&String::from_utf8_lossy(&text)) {
-            return Ok(Some(v));
+        ConsoleTransport::Dongle(dongle) => {
+            let text = dongle.query(cmd, DONGLE_CONSOLE_REPLY, |_| false)?;
+            Ok(parse(&text))
         }
     }
-    Ok(None)
 }
 
 /// Sends a console command and collects its response text until `is_complete` returns `true`, the stream goes idle
@@ -308,48 +504,60 @@ pub(crate) fn console_query<T>(
 /// If the keyboard disconnects mid-reply (e.g. during `keymap reset` reboot), any text already received is returned
 /// when `allow_disconnect` is `true`.
 pub(crate) fn console_query_text(
-    port: &mut dyn serialport::SerialPort,
+    port: &mut ConsoleTransport,
     cmd: &str,
     is_complete: impl Fn(&str) -> bool,
     allow_disconnect: bool,
 ) -> Result<String> {
-    const IDLE_DONE: Duration = Duration::from_millis(200);
-    let _ = port.clear(serialport::ClearBuffer::Input);
-    port.write_all(cmd.as_bytes()).map_err(|e| Error::Usb(format!("console: {e}")))?;
-    let _ = port.flush();
-    let deadline = Instant::now() + CONSOLE_REPLY;
-    let mut last_rx: Option<Instant> = None;
-    let mut text = Vec::new();
-    let mut buf = [0u8; 512];
-    while Instant::now() < deadline {
-        match port.read(&mut buf) {
-            Ok(0) => {}
-            Ok(n) => {
-                text.extend_from_slice(&buf[..n]);
-                last_rx = Some(Instant::now());
-                let s = String::from_utf8_lossy(&text);
-                if is_complete(&s) {
-                    return Ok(s.into_owned());
+    match port {
+        ConsoleTransport::Serial(serial) => {
+            const IDLE_DONE: Duration = Duration::from_millis(200);
+            let _ = serial.clear(serialport::ClearBuffer::Input);
+            serial.write_all(cmd.as_bytes()).map_err(|e| Error::Usb(format!("console: {e}")))?;
+            let _ = serial.flush();
+            let deadline = Instant::now() + CONSOLE_REPLY;
+            let mut last_rx: Option<Instant> = None;
+            let mut text = Vec::new();
+            let mut buf = [0u8; 512];
+            while Instant::now() < deadline {
+                match serial.read(&mut buf) {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        text.extend_from_slice(&buf[..n]);
+                        last_rx = Some(Instant::now());
+                        let s = String::from_utf8_lossy(&text);
+                        if is_complete(&s) {
+                            return Ok(s.into_owned());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                        if let Some(t) = last_rx
+                            && t.elapsed() >= IDLE_DONE
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) if allow_disconnect && !text.is_empty() => break,
+                    Err(e) => return Err(Error::Usb(format!("console: {e}"))),
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                if let Some(t) = last_rx
-                    && t.elapsed() >= IDLE_DONE
-                {
-                    break;
-                }
-            }
-            Err(_) if allow_disconnect && !text.is_empty() => break,
-            Err(e) => return Err(Error::Usb(format!("console: {e}"))),
+            Ok(String::from_utf8_lossy(&text).into_owned())
         }
+        ConsoleTransport::Dongle(dongle) => dongle.query(cmd, DONGLE_CONSOLE_REPLY, |_| false),
     }
-    Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
-/// Asks the console's `info` for the version (its version line is `<version>; sysclk …` or `<version>; stack …`).
+/// Asks the USB console's `info` for the version (its version line is `<version>; sysclk …` or `<version>; stack …`).
 fn console_version() -> Result<Option<String>> {
-    let mut port = open_console()?;
-    console_query(&mut *port, "info\r", parse_info_version)
+    let mut port = ConsoleTransport::Serial(open_serial_console()?);
+    console_query(&mut port, "info\r", parse_info_version)
+}
+
+/// Probes the 2.4 GHz dongle's `AA C0` tunnel with `info` to see if a paired Ctrl87 keyboard is reachable.
+fn dongle_console_version() -> Result<Option<String>> {
+    let dongle = open_dongle_console()?;
+    let text = dongle.query("info\r", DONGLE_DETECT_REPLY, |s| s.contains('\n') && parse_info_version(s).is_some())?;
+    Ok(parse_info_version(&text))
 }
 
 fn parse_info_version(text: &str) -> Option<String> {
@@ -377,5 +585,30 @@ mod tests {
         assert!(is_ctrl87(Some("CTRL87 RMK (test)"), None));
         assert!(!is_ctrl87(Some("CTRL87 probe"), Some("probe")));
         assert!(!is_ctrl87(Some("Some other pid.codes test device"), None));
+    }
+
+    #[test]
+    fn rf_tunnel_encodes_single_and_multi_chunk_commands() {
+        let short = encode_rf_cmd_chunks("info\r");
+        assert_eq!(short.len(), 1);
+        assert_eq!(short[0][0], 0);
+        assert_eq!(short[0][1], RF_VENDOR_MAGIC);
+        assert_eq!(short[0][2], RF_CMD_TUNNEL);
+        assert_eq!(short[0][3], 0);
+        assert_eq!(short[0][4], RF_FLAG_RESET | RF_FLAG_END | 4);
+        assert_eq!(&short[0][5..9], b"info");
+
+        let long_cmd = "backlight custom set 0 112233 445566 778899 aabbcc ddeeff\r";
+        let chunks = encode_rf_cmd_chunks(long_cmd);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0][4], RF_FLAG_RESET | 0x1C);
+        assert_eq!(chunks[1][3], 1);
+        assert_eq!(chunks[1][4], 28);
+        assert_eq!(chunks[2][3], 2);
+        assert_eq!(chunks[2][4], RF_FLAG_END | 1);
+        assert_eq!(chunks[2][5], b'f');
+
+        let pull = encode_rf_pull(3);
+        assert_eq!(&pull[1..5], &[RF_VENDOR_MAGIC, RF_CMD_TUNNEL, 3, RF_FLAG_ACK]);
     }
 }

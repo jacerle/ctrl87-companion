@@ -161,7 +161,7 @@ impl FirmwareInfoDialog {
         });
 
         match device_state {
-            Some(DeviceState::Ctrl87 { .. }) => this.request_refresh(),
+            Some(DeviceState::Ctrl87 { .. } | DeviceState::Ctrl87Dongle { .. }) => this.request_refresh(),
             Some(DeviceState::InLoader) => {
                 this.show_status(
                     "dialog-warning-symbolic",

@@ -959,7 +959,7 @@ fn is_error_or_usage_line(text: &str) -> bool {
     })
 }
 
-fn query_wireless_on_port(port: &mut dyn serialport::SerialPort) -> Result<Option<WirelessStatus>> {
+fn query_wireless_on_port(port: &mut device::ConsoleTransport) -> Result<Option<WirelessStatus>> {
     let radio_text = device::console_query_text(
         port,
         "radio\r",
@@ -995,7 +995,7 @@ fn query_wireless_on_port(port: &mut dyn serialport::SerialPort) -> Result<Optio
 pub fn read_firmware_info() -> Result<FirmwareInfo> {
     let mut port = device::open_console()?;
     let text = device::console_query_text(
-        &mut *port,
+        &mut port,
         "info\r",
         |s| {
             let has_ver = parse_firmware_info(s).is_some();
@@ -1012,7 +1012,7 @@ pub fn read_config() -> Result<KeyboardConfig> {
     let mut port = device::open_console()?;
 
     let display_text = device::console_query_text(
-        &mut *port,
+        &mut port,
         "display\r",
         |s| parse_display_labels(s).is_some() || is_error_or_usage_line(s),
         false,
@@ -1021,7 +1021,7 @@ pub fn read_config() -> Result<KeyboardConfig> {
     let display_key_labels = display.map(|d| d.key_labels).or_else(|| parse_display_labels(&display_text));
 
     let logo_text = device::console_query_text(
-        &mut *port,
+        &mut port,
         "logo\r",
         |s| parse_logo_config(s).is_some() || is_error_or_usage_line(s),
         false,
@@ -1029,7 +1029,7 @@ pub fn read_config() -> Result<KeyboardConfig> {
     let logo = parse_logo_config(&logo_text);
 
     let power_text = device::console_query_text(
-        &mut *port,
+        &mut port,
         "power\r",
         |s| parse_power_deep_sleep(s).is_some() || parse_power_slow(s).is_some() || is_error_or_usage_line(s),
         false,
@@ -1038,7 +1038,7 @@ pub fn read_config() -> Result<KeyboardConfig> {
     let slow_sleep = parse_power_slow(&power_text);
 
     let backlight_text = device::console_query_text(
-        &mut *port,
+        &mut port,
         "backlight\r",
         |s| parse_lighting_idle(s).is_some() || is_error_or_usage_line(s),
         false,
@@ -1047,17 +1047,17 @@ pub fn read_config() -> Result<KeyboardConfig> {
     let lighting_idle = parse_lighting_idle(&backlight_text);
 
     let battery_text = device::console_query_text(
-        &mut *port,
+        &mut port,
         "battery\r",
         |s| parse_battery(s).is_some() || is_error_or_usage_line(s),
         false,
     )?;
     let battery = parse_battery(&battery_text);
 
-    let wireless = query_wireless_on_port(&mut *port)?;
+    let wireless = query_wireless_on_port(&mut port)?;
 
     let crash_text = device::console_query_text(
-        &mut *port,
+        &mut port,
         "crash\r",
         |s| parse_crash_log(s).is_some() || is_error_or_usage_line(s),
         false,
@@ -1082,7 +1082,7 @@ pub fn read_config() -> Result<KeyboardConfig> {
 pub fn set_display_key_labels(enabled: bool) -> Result<bool> {
     let mut port = device::open_console()?;
     let cmd = if enabled { "display labels on\r" } else { "display labels off\r" };
-    match device::console_query(&mut *port, cmd, parse_display_labels)? {
+    match device::console_query(&mut port, cmd, parse_display_labels)? {
         Some(actual) if actual == enabled => Ok(actual),
         Some(actual) => Err(Error::Protocol(format!(
             "keyboard reported display key labels={}, expected {}",
@@ -1096,7 +1096,7 @@ pub fn set_display_key_labels(enabled: bool) -> Result<bool> {
 fn run_display_cmd(cmd: &str) -> Result<DisplayConfig> {
     let mut port = device::open_console()?;
     let text = device::console_query_text(
-        &mut *port,
+        &mut port,
         cmd,
         |s| parse_display_config(s).is_some() || is_error_or_usage_line(s),
         false,
@@ -1147,7 +1147,7 @@ pub fn set_display_colour(colour: ZoneColour) -> Result<DisplayConfig> {
 fn run_logo_cmd(cmd: &str) -> Result<LogoConfig> {
     let mut port = device::open_console()?;
     let text = device::console_query_text(
-        &mut *port,
+        &mut port,
         cmd,
         |s| parse_logo_config(s).is_some() || is_error_or_usage_line(s),
         false,
@@ -1176,7 +1176,7 @@ pub fn set_logo_level(level: u8) -> Result<LogoConfig> {
 fn run_backlight_cmd(cmd: &str) -> Result<BacklightConfig> {
     let mut port = device::open_console()?;
     let text = device::console_query_text(
-        &mut *port,
+        &mut port,
         cmd,
         |s| parse_backlight_config(s).is_some() || is_error_or_usage_line(s),
         false,
@@ -1234,7 +1234,7 @@ pub fn set_deep_sleep(setting: DeepSleep) -> Result<DeepSleep> {
         }
     };
     let mut port = device::open_console()?;
-    match device::console_query(&mut *port, &cmd, parse_power_deep_sleep)? {
+    match device::console_query(&mut port, &cmd, parse_power_deep_sleep)? {
         Some(actual) if actual == setting => Ok(actual),
         Some(actual) => Err(Error::Protocol(format!("keyboard reported deep sleep {actual:?}, expected {setting:?}"))),
         None => Err(Error::Protocol("keyboard did not confirm deep sleep change".into())),
@@ -1245,7 +1245,7 @@ pub fn set_deep_sleep(setting: DeepSleep) -> Result<DeepSleep> {
 pub fn set_slow_sleep(mode: SlowSleepMode) -> Result<SlowSleepMode> {
     let mut port = device::open_console()?;
     let cmd = format!("power slow {}\r", mode.as_cmd());
-    match device::console_query(&mut *port, &cmd, parse_power_slow)? {
+    match device::console_query(&mut port, &cmd, parse_power_slow)? {
         Some(actual) if actual == mode => Ok(actual),
         Some(actual) => Err(Error::Protocol(format!("keyboard reported slow sleep {actual:?}, expected {mode:?}"))),
         None => Err(Error::Protocol("keyboard did not confirm idle clock scaling change".into())),
@@ -1255,7 +1255,7 @@ pub fn set_slow_sleep(mode: SlowSleepMode) -> Result<SlowSleepMode> {
 fn run_idle_cmd(cmd: &str) -> Result<LightingIdleConfig> {
     let mut port = device::open_console()?;
     let text = device::console_query_text(
-        &mut *port,
+        &mut port,
         cmd,
         |s| parse_lighting_idle(s).is_some() || is_error_or_usage_line(s),
         false,
@@ -1310,7 +1310,7 @@ pub fn set_lighting_idle_percent(pct: u8) -> Result<LightingIdleConfig> {
 pub fn read_per_key_colors() -> Result<PerKeyColors> {
     let mut port = device::open_console()?;
     let text = device::console_query_text(
-        &mut *port,
+        &mut port,
         "backlight custom get\r",
         |s| parse_per_key_colors(s).is_some() || is_error_or_usage_line(s),
         false,
@@ -1319,7 +1319,7 @@ pub fn read_per_key_colors() -> Result<PerKeyColors> {
         .ok_or_else(|| Error::Protocol("keyboard did not return custom per-key colours (update firmware?)".into()))
 }
 
-fn send_custom_chunk(port: &mut dyn serialport::SerialPort, start_idx: usize, chunk: &[[u8; 3]]) -> Result<()> {
+fn send_custom_chunk(port: &mut device::ConsoleTransport, start_idx: usize, chunk: &[[u8; 3]]) -> Result<()> {
     let mut cmd = format!("backlight custom set {start_idx} ");
     for [r, g, b] in chunk {
         let _ = write!(cmd, "{r:02x}{g:02x}{b:02x}");
@@ -1337,11 +1337,11 @@ fn send_custom_chunk(port: &mut dyn serialport::SerialPort, start_idx: usize, ch
 pub fn write_per_key_colors(colors: &PerKeyColors, activate_custom_mode: bool) -> Result<()> {
     let mut port = device::open_console()?;
     for (chunk_idx, chunk) in colors.keys.chunks(8).enumerate() {
-        send_custom_chunk(&mut *port, chunk_idx * 8, chunk)?;
+        send_custom_chunk(&mut port, chunk_idx * 8, chunk)?;
     }
     if activate_custom_mode {
         let text = device::console_query_text(
-            &mut *port,
+            &mut port,
             "backlight custom mode\r",
             |s| s.lines().any(|l| l.trim().starts_with("custom:")),
             false,
@@ -1363,7 +1363,7 @@ pub fn write_per_key_range(start_idx: u8, rgb: &[[u8; 3]]) -> Result<()> {
         )));
     }
     let mut port = device::open_console()?;
-    send_custom_chunk(&mut *port, start, rgb)
+    send_custom_chunk(&mut port, start, rgb)
 }
 
 /// Fills all 84 custom per-key RGB colours with a single colour (`backlight custom fill RRGGBB`).
@@ -1371,7 +1371,7 @@ pub fn fill_per_key_colors(rgb: [u8; 3]) -> Result<()> {
     let mut port = device::open_console()?;
     let cmd = format!("backlight custom fill {:02x}{:02x}{:02x}\r", rgb[0], rgb[1], rgb[2]);
     let text =
-        device::console_query_text(&mut *port, &cmd, |s| s.lines().any(|l| l.trim().starts_with("custom:")), false)?;
+        device::console_query_text(&mut port, &cmd, |s| s.lines().any(|l| l.trim().starts_with("custom:")), false)?;
     if text.lines().any(|l| l.trim() == "custom: ok") {
         Ok(())
     } else {
@@ -1383,7 +1383,7 @@ pub fn fill_per_key_colors(rgb: [u8; 3]) -> Result<()> {
 pub fn activate_custom_backlight_mode() -> Result<()> {
     let mut port = device::open_console()?;
     let text = device::console_query_text(
-        &mut *port,
+        &mut port,
         "backlight custom mode\r",
         |s| s.lines().any(|l| l.trim().starts_with("custom:")),
         false,
@@ -1399,7 +1399,7 @@ pub fn activate_custom_backlight_mode() -> Result<()> {
 pub fn read_battery() -> Result<BatteryStatus> {
     let mut port = device::open_console()?;
     let text = device::console_query_text(
-        &mut *port,
+        &mut port,
         "battery\r",
         |s| parse_battery(s).is_some() || is_error_or_usage_line(s),
         false,
@@ -1410,7 +1410,7 @@ pub fn read_battery() -> Result<BatteryStatus> {
 /// Reads active wireless output, 2.4 GHz radio state, and BLE status.
 pub fn read_wireless_status() -> Result<WirelessStatus> {
     let mut port = device::open_console()?;
-    query_wireless_on_port(&mut *port)?
+    query_wireless_on_port(&mut port)?
         .ok_or_else(|| Error::Protocol("keyboard did not return wireless output status".into()))
 }
 
@@ -1420,13 +1420,13 @@ pub fn set_wireless_output(output: WirelessOutput) -> Result<WirelessStatus> {
     match output {
         WirelessOutput::Usb => {
             let _ = device::console_query_text(
-                &mut *port,
+                &mut port,
                 "radio off\r",
                 |s| parse_radio_status(s).is_some() || is_error_or_usage_line(s),
                 false,
             )?;
             let _ = device::console_query_text(
-                &mut *port,
+                &mut port,
                 "ble off\r",
                 |s| s.lines().any(|l| l.trim().starts_with("ble:")),
                 false,
@@ -1434,7 +1434,7 @@ pub fn set_wireless_output(output: WirelessOutput) -> Result<WirelessStatus> {
         }
         WirelessOutput::Radio24G => {
             let text = device::console_query_text(
-                &mut *port,
+                &mut port,
                 "radio on\r",
                 |s| parse_radio_status(s).is_some() || is_error_or_usage_line(s),
                 false,
@@ -1448,7 +1448,7 @@ pub fn set_wireless_output(output: WirelessOutput) -> Result<WirelessStatus> {
                 return Err(Error::Protocol(format!("Bluetooth slot {slot} is outside 1..=3")));
             }
             let text = device::console_query_text(
-                &mut *port,
+                &mut port,
                 &format!("ble slot {slot}\r"),
                 |s| s.lines().any(|l| l.trim().starts_with("ble:") || l.trim().starts_with("usage:")),
                 false,
@@ -1458,7 +1458,7 @@ pub fn set_wireless_output(output: WirelessOutput) -> Result<WirelessStatus> {
             }
         }
     }
-    query_wireless_on_port(&mut *port)?
+    query_wireless_on_port(&mut port)?
         .ok_or_else(|| Error::Protocol("keyboard did not report updated wireless status".into()))
 }
 
@@ -1466,7 +1466,7 @@ pub fn set_wireless_output(output: WirelessOutput) -> Result<WirelessStatus> {
 pub fn pair_radio() -> Result<String> {
     let mut port = device::open_console()?;
     let text = device::console_query_text(
-        &mut *port,
+        &mut port,
         "radio pair\r",
         |s| parse_radio_status(s).is_some() || s.contains("eFuse read failed"),
         false,
@@ -1487,7 +1487,7 @@ pub fn pair_ble(slot: u8) -> Result<String> {
     }
     let mut port = device::open_console()?;
     let text = device::console_query_text(
-        &mut *port,
+        &mut port,
         &format!("ble pair {slot}\r"),
         |s| s.lines().any(|l| l.trim().starts_with("ble:") || l.trim().starts_with("usage:")),
         false,
@@ -1503,7 +1503,7 @@ pub fn pair_ble(slot: u8) -> Result<String> {
 pub fn read_crash_log() -> Result<CrashLogStatus> {
     let mut port = device::open_console()?;
     let text = device::console_query_text(
-        &mut *port,
+        &mut port,
         "crash\r",
         |s| parse_crash_log(s).is_some() || is_error_or_usage_line(s),
         false,
@@ -1515,7 +1515,7 @@ pub fn read_crash_log() -> Result<CrashLogStatus> {
 pub fn clear_crash_log() -> Result<CrashLogStatus> {
     let mut port = device::open_console()?;
     let text = device::console_query_text(
-        &mut *port,
+        &mut port,
         "crash clear\r",
         |s| parse_crash_log(s).is_some() || is_error_or_usage_line(s),
         false,
@@ -1527,7 +1527,7 @@ pub fn clear_crash_log() -> Result<CrashLogStatus> {
 pub fn read_keymap_status() -> Result<KeymapStatus> {
     let mut port = device::open_console()?;
     let text = device::console_query_text(
-        &mut *port,
+        &mut port,
         "keymap\r",
         |s| parse_keymap_status(s).is_some() && s.lines().any(|l| l.trim().starts_with("start:")),
         false,
@@ -1539,7 +1539,7 @@ pub fn read_keymap_status() -> Result<KeymapStatus> {
 pub fn reset_keymap() -> Result<()> {
     let mut port = device::open_console()?;
     let text = device::console_query_text(
-        &mut *port,
+        &mut port,
         "keymap reset\r",
         |s| s.contains("storage erased, rebooting") || s.contains("erase failed:"),
         true,

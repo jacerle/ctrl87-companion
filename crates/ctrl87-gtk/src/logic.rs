@@ -53,7 +53,7 @@ impl ConfigViewState {
     #[must_use]
     pub fn from_detection(result: &Result<DeviceState, Error>) -> Self {
         match result {
-            Ok(DeviceState::Ctrl87 { .. }) => Self::Loading,
+            Ok(DeviceState::Ctrl87 { .. } | DeviceState::Ctrl87Dongle { .. }) => Self::Loading,
             Ok(DeviceState::NotFound) => Self::Unavailable {
                 reason: String::from("Connect a keyboard running Ctrl87 firmware to view or change configuration."),
             },
@@ -829,6 +829,14 @@ impl StatusBannerDisplay {
     pub fn from_detection(result: &Result<DeviceState, Error>) -> Self {
         match result {
             Ok(DeviceState::Ctrl87 { .. }) => Self::hidden(),
+            Ok(DeviceState::Ctrl87Dongle { .. }) => Self {
+                revealed: true,
+                title: String::from(
+                    "Connected via 2.4 GHz dongle — live configuration enabled (connect via USB to flash)",
+                ),
+                button_label: "",
+                action: BannerAction::None,
+            },
             Ok(DeviceState::NotFound) => Self {
                 revealed: true,
                 title: String::from("No CTRL87 keyboard detected — connect via USB"),

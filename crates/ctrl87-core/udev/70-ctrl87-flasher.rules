@@ -7,3 +7,5 @@ SUBSYSTEM=="usb", ATTRS{idVendor}=="a700", ATTRS{idProduct}=="0002", TAG+="uacce
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="36b0", ATTRS{idProduct}=="2009", TAG+="uaccess"
 # Ctrl87 firmware (1209:0001): its console, to ask it to restart into the loader and to read its version.
 SUBSYSTEM=="tty", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0001", TAG+="uaccess"
+# 2.4 GHz dongle (36b0:2002): its HID interface, for wireless live configuration over the AA C0 tunnel.
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="36b0", ATTRS{idProduct}=="2002", TAG+="uaccess"

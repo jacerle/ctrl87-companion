@@ -604,7 +604,7 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
             *state.last_device_state.borrow_mut() = res.as_ref().ok().cloned();
             state.set_banner(&StatusBannerDisplay::from_detection(&res));
             state.config_view.on_detection(&res);
-            if matches!(res, Ok(DeviceState::Ctrl87 { .. })) {
+            if matches!(res, Ok(DeviceState::Ctrl87 { .. } | DeviceState::Ctrl87Dongle { .. })) {
                 worker::spawn_read_config(state.tx.clone());
             }
         }

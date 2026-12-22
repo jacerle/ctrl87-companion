@@ -3,6 +3,13 @@
 All notable user-facing changes to Ctrl87 Flasher are documented here.
 Each release section (`## [vX.Y.Z]`) is published automatically as the GitHub Release notes.
 
+## [v1.8.0] - 2026-12-22
+
+### Highlights
+
+- **Live 16-Band Audio Spectrum Analyzer (`ctrl87 spectrum`):** Stream system audio output (via PipeWire / PulseAudio monitor) as a 16-column live spectrum analyzer on the CTRL87's `16 × 12` dot-matrix display, with sub-pixel bar smoothing, peak-hold decay, rolling AGC, automatic silence gating, and hotplug reconnect across both USB CDC-ACM and the 2.4 GHz dongle (`0xAA 0xC1`). Supports three on-device styles: **VU Meter**, **Synthwave**, and **Keyboard Theme** (follows `Fn+PgUp` colour / rainbow).
+- **GNOME Shell Quick Settings Extension:** Added an optional GNOME Shell 47–51 Quick Settings toggle (`gnome-extension/ctrl87-spectrum@jacerle.github.io`) with an immutable-distro-safe user installer (`gnome-extension/install.sh`) to switch spectrum styles and transports directly from the GNOME top-right panel without keeping the GUI app or a terminal open.
+
 ## [v1.7.0] - 2026-12-22
 
 ### Highlights

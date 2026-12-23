@@ -10,6 +10,9 @@ import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import io.github.jacerle.ctrl87.protocol.ProtocolException
 import io.github.jacerle.ctrl87.protocol.RfTunnelCodec
 import io.github.jacerle.ctrl87.protocol.SpectrumMeta
@@ -40,18 +43,24 @@ class BleGattTransport private constructor(
 ) : Ctrl87Transport {
 
     companion object {
+        private const val TAG = "BleGattTransport"
         val SERVICE_UUID: UUID = UUID.fromString("c8700001-7370-6563-7472-756d6374726c")
         val IO_CHAR_UUID: UUID = UUID.fromString("c8700002-7370-6563-7472-756d6374726c")
         private val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         private const val CONNECT_TIMEOUT_MS = 10_000L
         private const val QUERY_TIMEOUT_MS = 4_000L
         private const val RETRY_INTERVAL_MS = 280L
+        private const val CACHE_REFRESH_DELAY_MS = 300L
 
         suspend fun connect(context: Context, device: BluetoothDevice): Result<BleGattTransport> {
             val ready = CompletableDeferred<Result<BleGattTransport>>()
             val rxChannel = Channel<ByteArray>(capacity = 16)
             val writeBusy = AtomicBoolean(false)
             val connectedFlag = AtomicBoolean(false)
+            val discoveryStarted = AtomicBoolean(false)
+            val cacheRefreshed = AtomicBoolean(false)
+            val cccdStarted = AtomicBoolean(false)
+            val mainHandler = Handler(Looper.getMainLooper())
             var ioCharRef: BluetoothGattCharacteristic? = null
 
             val name = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: device.address
@@ -60,7 +69,7 @@ class BleGattTransport private constructor(
                 override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                     if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                         connectedFlag.set(true)
-                        if (!gatt.requestMtu(64)) {
+                        if (!gatt.requestMtu(64) && discoveryStarted.compareAndSet(false, true)) {
                             gatt.discoverServices()
                         }
                     } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
@@ -74,21 +83,23 @@ class BleGattTransport private constructor(
                 }
 
                 override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+                    if (ready.isCompleted) return
                     if (mtu < 35) {
-                        if (!ready.isCompleted) {
-                            ready.complete(
-                                Result.failure(
-                                    ProtocolException("BLE ATT MTU ($mtu) too small for 32-byte Ctrl87 frames (need >= 35)"),
-                                ),
-                            )
-                        }
+                        ready.complete(
+                            Result.failure(
+                                ProtocolException("BLE ATT MTU ($mtu) too small for 32-byte Ctrl87 frames (need >= 35)"),
+                            ),
+                        )
                         gatt.disconnect()
                         return
                     }
-                    gatt.discoverServices()
+                    if (discoveryStarted.compareAndSet(false, true)) {
+                        gatt.discoverServices()
+                    }
                 }
 
                 override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                    if (ready.isCompleted) return
                     if (status != BluetoothGatt.GATT_SUCCESS) {
                         ready.complete(Result.failure(ProtocolException("BLE service discovery failed ($status)")))
                         return
@@ -96,6 +107,17 @@ class BleGattTransport private constructor(
                     val service = gatt.getService(SERVICE_UUID)
                     val ioChar = service?.getCharacteristic(IO_CHAR_UUID)
                     if (ioChar == null) {
+                        val uuids = gatt.services.joinToString { it.uuid.toString() }
+                        Log.w(TAG, "Vendor service $SERVICE_UUID not in GATT table (refreshed=${cacheRefreshed.get()}): [$uuids]")
+                        if (cacheRefreshed.compareAndSet(false, true) && refreshDeviceCache(gatt)) {
+                            Log.i(TAG, "Refreshed Android GATT cache; re-running discoverServices()")
+                            mainHandler.postDelayed({
+                                if (connectedFlag.get() && !ready.isCompleted) {
+                                    gatt.discoverServices()
+                                }
+                            }, CACHE_REFRESH_DELAY_MS)
+                            return
+                        }
                         ready.complete(
                             Result.failure(
                                 ProtocolException(
@@ -105,6 +127,7 @@ class BleGattTransport private constructor(
                         )
                         return
                     }
+                    if (!cccdStarted.compareAndSet(false, true)) return
                     ioCharRef = ioChar
                     gatt.setCharacteristicNotification(ioChar, true)
                     val cccd = ioChar.getDescriptor(CCCD_UUID)
@@ -184,6 +207,11 @@ class BleGattTransport private constructor(
                 Result.failure(ProtocolException("BLE connection timed out"))
             }
         }
+
+        private fun refreshDeviceCache(gatt: BluetoothGatt): Boolean = runCatching {
+            val method = gatt.javaClass.getMethod("refresh")
+            (method.invoke(gatt) as? Boolean) == true
+        }.getOrDefault(false)
 
         private fun writeCccd(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

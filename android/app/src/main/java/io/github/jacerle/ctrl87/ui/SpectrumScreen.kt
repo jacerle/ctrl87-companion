@@ -16,15 +16,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -32,9 +26,6 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -42,23 +33,25 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.jacerle.ctrl87.data.AudioCaptureSource
 import io.github.jacerle.ctrl87.protocol.SpectrumPacket
 import io.github.jacerle.ctrl87.protocol.SpectrumStyle
 import io.github.jacerle.ctrl87.protocol.SpectrumTarget
+import io.github.jacerle.ctrl87.service.SpectrumRuntimeState
 import io.github.jacerle.ctrl87.transport.TransportPreference
 import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.StateFlow
 
-@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SpectrumScreen(
     viewModel: SpectrumViewModel,
-    onStartSpectrum: () -> Unit,
+    onStartSpectrum: (AudioCaptureSource) -> Unit,
     onStopSpectrum: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val conn by viewModel.connectionState.collectAsStateWithLifecycle()
-    val runtime by viewModel.runtimeState.collectAsStateWithLifecycle()
     val bondedBle by viewModel.bondedBleDevices.collectAsStateWithLifecycle()
     val battery by viewModel.battery.collectAsStateWithLifecycle()
     val statusMsg by viewModel.statusMessage.collectAsStateWithLifecycle()
@@ -131,48 +124,24 @@ fun SpectrumScreen(
                 if (settings.transportPreference == TransportPreference.BLE ||
                     settings.transportPreference == TransportPreference.AUTO
                 ) {
-                    var bleExpanded by remember { mutableStateOf(false) }
-                    val selectedName = bondedBle.firstOrNull { it.address == settings.selectedBleAddress }?.name
+                    val selectedIdx = bondedBle.indexOfFirst { it.address == settings.selectedBleAddress }
+                    val selectedName = bondedBle.getOrNull(selectedIdx)?.name
                         ?: "Auto-detect paired CTRL87"
-                    ExposedDropdownMenuBox(
-                        expanded = bleExpanded,
-                        onExpandedChange = {
-                            if (it) viewModel.refreshBondedDevices()
-                            bleExpanded = it
-                        },
-                    ) {
-                        OutlinedTextField(
-                            value = selectedName,
-                            onValueChange = {},
-                            readOnly = true,
-                            label = { Text("Bluetooth Device") },
-                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = bleExpanded) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .menuAnchor(MenuAnchorType.PrimaryNotEditable),
-                        )
-                        ExposedDropdownMenu(
-                            expanded = bleExpanded,
-                            onDismissRequest = { bleExpanded = false },
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Auto-detect paired CTRL87") },
-                                onClick = {
-                                    viewModel.setSelectedBleAddress(null)
-                                    bleExpanded = false
-                                },
-                            )
-                            bondedBle.forEach { dev ->
-                                DropdownMenuItem(
-                                    text = { Text("${dev.name} (${dev.address})") },
-                                    onClick = {
-                                        viewModel.setSelectedBleAddress(dev.address)
-                                        bleExpanded = false
-                                    },
-                                )
-                            }
-                        }
+                    val options = buildList {
+                        add("Auto-detect paired CTRL87")
+                        bondedBle.forEach { dev -> add("${dev.name} (${dev.address})") }
                     }
+                    SelectorField(
+                        label = "Bluetooth Device",
+                        selectedText = selectedName,
+                        options = options,
+                        selectedIndex = if (selectedIdx >= 0) selectedIdx + 1 else 0,
+                        onOpen = { viewModel.refreshBondedDevices() },
+                        onSelect = { idx ->
+                            val addr = if (idx == 0) null else bondedBle.getOrNull(idx - 1)?.address
+                            viewModel.setSelectedBleAddress(addr)
+                        },
+                    )
                 }
             }
         }
@@ -183,45 +152,23 @@ fun SpectrumScreen(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column {
-                        Text("Live Audio Spectrum", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            text = when {
-                                runtime.running && runtime.isSilent -> "Streaming (silent — play audio or check app capture)"
-                                runtime.running -> "Streaming ${settings.style.label}"
-                                else -> "Captures phone media playback"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Button(
-                        onClick = { if (runtime.running) onStopSpectrum() else onStartSpectrum() },
-                        colors = if (runtime.running) {
-                            ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                        } else {
-                            ButtonDefaults.buttonColors()
-                        },
-                    ) {
-                        Text(if (runtime.running) "Stop" else "Start")
-                    }
-                }
-
-                SpectrumBarsCanvas(
-                    bars = runtime.bars,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(84.dp),
+                LiveSpectrumPreviewSection(
+                    runtimeState = viewModel.runtimeState,
+                    styleLabel = settings.style.label,
+                    audioSource = settings.audioSource,
+                    onStart = { onStartSpectrum(settings.audioSource) },
+                    onStop = onStopSpectrum,
                 )
 
-                runtime.error?.let { err ->
-                    Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                }
+                SelectorField(
+                    label = "Audio Source",
+                    selectedText = settings.audioSource.label,
+                    options = AudioCaptureSource.entries.map { "${it.label} — ${it.description}" },
+                    selectedIndex = AudioCaptureSource.entries.indexOf(settings.audioSource),
+                    onSelect = { idx ->
+                        AudioCaptureSource.entries.getOrNull(idx)?.let { viewModel.setAudioSource(it) }
+                    },
+                )
 
                 Text("Visualizer", style = MaterialTheme.typography.labelLarge)
                 FlowRow(
@@ -237,39 +184,16 @@ fun SpectrumScreen(
                     }
                 }
 
-                // Per-style theme dropdown
+                // Per-style theme picker
                 val themes = settings.style.themes
                 val activeThemeIdx = settings.themeFor(settings.style)
-                var themeExpanded by remember(settings.style) { mutableStateOf(false) }
-                ExposedDropdownMenuBox(
-                    expanded = themeExpanded,
-                    onExpandedChange = { themeExpanded = it },
-                ) {
-                    OutlinedTextField(
-                        value = themes.getOrElse(activeThemeIdx) { "Default" },
-                        onValueChange = {},
-                        readOnly = true,
-                        label = { Text("Colour Theme (${settings.style.label})") },
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = themeExpanded) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .menuAnchor(MenuAnchorType.PrimaryNotEditable),
-                    )
-                    ExposedDropdownMenu(
-                        expanded = themeExpanded,
-                        onDismissRequest = { themeExpanded = false },
-                    ) {
-                        themes.forEachIndexed { idx, name ->
-                            DropdownMenuItem(
-                                text = { Text(name) },
-                                onClick = {
-                                    viewModel.setTheme(settings.style, idx)
-                                    themeExpanded = false
-                                },
-                            )
-                        }
-                    }
-                }
+                SelectorField(
+                    label = "Colour Theme (${settings.style.label})",
+                    selectedText = themes.getOrElse(activeThemeIdx) { "Default" },
+                    options = themes,
+                    selectedIndex = activeThemeIdx,
+                    onSelect = { idx -> viewModel.setTheme(settings.style, idx) },
+                )
 
                 Text("Output Target", style = MaterialTheme.typography.labelLarge)
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
@@ -345,6 +269,61 @@ fun SpectrumScreen(
         }
 
         Spacer(Modifier.height(16.dp))
+    }
+}
+
+@Composable
+private fun LiveSpectrumPreviewSection(
+    runtimeState: StateFlow<SpectrumRuntimeState>,
+    styleLabel: String,
+    audioSource: AudioCaptureSource,
+    onStart: () -> Unit,
+    onStop: () -> Unit,
+) {
+    val runtime by runtimeState.collectAsStateWithLifecycle()
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text("Live Audio Spectrum", style = MaterialTheme.typography.titleMedium)
+            Text(
+                text = when {
+                    runtime.running && runtime.isSilent -> when (audioSource) {
+                        AudioCaptureSource.OUTPUT_MIX -> "Streaming (silent — play audio, or switch to Playback Capture)"
+                        AudioCaptureSource.MICROPHONE -> "Streaming (silent — listening via microphone)"
+                        AudioCaptureSource.PLAYBACK_CAPTURE -> "Streaming (silent — play audio or check app capture)"
+                    }
+                    runtime.running -> "Streaming $styleLabel"
+                    else -> audioSource.description
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Button(
+            onClick = { if (runtime.running) onStop() else onStart() },
+            colors = if (runtime.running) {
+                ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+            } else {
+                ButtonDefaults.buttonColors()
+            },
+        ) {
+            Text(if (runtime.running) "Stop" else "Start")
+        }
+    }
+
+    SpectrumBarsCanvas(
+        bars = runtime.bars,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(84.dp),
+    )
+
+    runtime.error?.let { err ->
+        Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
     }
 }
 

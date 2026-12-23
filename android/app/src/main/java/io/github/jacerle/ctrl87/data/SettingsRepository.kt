@@ -16,6 +16,33 @@ import kotlinx.coroutines.flow.map
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "ctrl87_prefs")
 
+enum class AudioCaptureSource(
+    val cliId: String,
+    val label: String,
+    val description: String,
+) {
+    OUTPUT_MIX(
+        cliId = "output_mix",
+        label = "Audio Output",
+        description = "System audio mix — no screen share prompt",
+    ),
+    MICROPHONE(
+        cliId = "mic",
+        label = "Microphone",
+        description = "Phone microphone — no screen share prompt",
+    ),
+    PLAYBACK_CAPTURE(
+        cliId = "playback",
+        label = "Playback Capture",
+        description = "Full PCM capture — requires Android screen-share consent",
+    );
+
+    companion object {
+        fun fromCliId(id: String): AudioCaptureSource =
+            entries.firstOrNull { it.cliId == id } ?: OUTPUT_MIX
+    }
+}
+
 data class SpectrumSettings(
     val style: SpectrumStyle = SpectrumStyle.VU,
     val target: SpectrumTarget = SpectrumTarget.BOTH,
@@ -24,6 +51,7 @@ data class SpectrumSettings(
     val themes: Map<SpectrumStyle, Int> = emptyMap(),
     val transportPreference: TransportPreference = TransportPreference.AUTO,
     val selectedBleAddress: String? = null,
+    val audioSource: AudioCaptureSource = AudioCaptureSource.OUTPUT_MIX,
 ) {
     fun themeFor(style: SpectrumStyle): Int =
         (themes[style] ?: 0).coerceIn(0, (style.themes.size - 1).coerceAtLeast(0))
@@ -37,6 +65,7 @@ class SettingsRepository(private val context: Context) {
         val GAIN = floatPreferencesKey("spectrum_gain")
         val TRANSPORT = stringPreferencesKey("transport_preference")
         val BLE_ADDR = stringPreferencesKey("selected_ble_address")
+        val AUDIO_SOURCE = stringPreferencesKey("audio_capture_source")
 
         fun themeKey(style: SpectrumStyle) = intPreferencesKey("theme_${style.cliId}")
     }
@@ -55,6 +84,9 @@ class SettingsRepository(private val context: Context) {
                 prefs[Keys.TRANSPORT] ?: TransportPreference.AUTO.cliId,
             ),
             selectedBleAddress = prefs[Keys.BLE_ADDR],
+            audioSource = AudioCaptureSource.fromCliId(
+                prefs[Keys.AUDIO_SOURCE] ?: AudioCaptureSource.OUTPUT_MIX.cliId,
+            ),
         )
     }
 
@@ -86,5 +118,9 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { prefs ->
             if (address == null) prefs.remove(Keys.BLE_ADDR) else prefs[Keys.BLE_ADDR] = address
         }
+    }
+
+    suspend fun setAudioSource(source: AudioCaptureSource) {
+        context.dataStore.edit { it[Keys.AUDIO_SOURCE] = source.cliId }
     }
 }

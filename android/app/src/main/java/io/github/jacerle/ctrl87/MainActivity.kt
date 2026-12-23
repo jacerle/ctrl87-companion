@@ -3,6 +3,7 @@ package io.github.jacerle.ctrl87
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
@@ -26,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
+import io.github.jacerle.ctrl87.data.AudioCaptureSource
 import io.github.jacerle.ctrl87.service.SpectrumForegroundService
 import io.github.jacerle.ctrl87.ui.ConfigScreen
 import io.github.jacerle.ctrl87.ui.ConfigViewModel
@@ -40,20 +42,21 @@ class MainActivity : ComponentActivity() {
     ) { result ->
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
-            SpectrumForegroundService.start(this, result.resultCode, data)
+            SpectrumForegroundService.startWithProjection(this, result.resultCode, data)
         }
     }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { granted ->
-        if (granted[Manifest.permission.RECORD_AUDIO] == true && pendingStartSpectrum) {
-            pendingStartSpectrum = false
-            launchMediaProjectionPrompt()
+        val pending = pendingAudioSource
+        if (granted[Manifest.permission.RECORD_AUDIO] == true && pending != null) {
+            pendingAudioSource = null
+            launchSpectrumCapture(pending)
         }
     }
 
-    private var pendingStartSpectrum = false
+    private var pendingAudioSource: AudioCaptureSource? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -87,7 +90,7 @@ class MainActivity : ComponentActivity() {
                     when (selectedTab) {
                         0 -> SpectrumScreen(
                             viewModel = spectrumVm,
-                            onStartSpectrum = { startSpectrumWithChecks() },
+                            onStartSpectrum = { source -> startSpectrumWithChecks(source) },
                             onStopSpectrum = { SpectrumForegroundService.stop(this) },
                             modifier = Modifier.padding(innerPadding),
                         )
@@ -116,19 +119,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startSpectrumWithChecks() {
+    private fun startSpectrumWithChecks(source: AudioCaptureSource) {
         val hasAudio = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         if (!hasAudio) {
-            pendingStartSpectrum = true
+            pendingAudioSource = source
             permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
             return
         }
-        launchMediaProjectionPrompt()
+        launchSpectrumCapture(source)
     }
 
-    private fun launchMediaProjectionPrompt() {
-        val pm = getSystemService(MediaProjectionManager::class.java)
-        projectionLauncher.launch(pm.createScreenCaptureIntent())
+    private fun launchSpectrumCapture(source: AudioCaptureSource) {
+        if (source == AudioCaptureSource.PLAYBACK_CAPTURE) {
+            val pm = getSystemService(MediaProjectionManager::class.java)
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                pm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+            } else {
+                pm.createScreenCaptureIntent()
+            }
+            projectionLauncher.launch(intent)
+        } else {
+            SpectrumForegroundService.startDirect(this, source)
+        }
     }
 }

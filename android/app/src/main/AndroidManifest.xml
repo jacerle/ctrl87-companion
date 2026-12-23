@@ -13,8 +13,10 @@
         android:usesPermissionFlags="neverForLocation" />
 
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
@@ -36,6 +38,7 @@
 
         <activity
             android:name=".MainActivity"
+            android:configChanges="keyboard|keyboardHidden|navigation"
             android:exported="true"
             android:launchMode="singleTop">
             <intent-filter>
@@ -60,7 +63,7 @@
         <service
             android:name=".service.SpectrumForegroundService"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection|connectedDevice" />
+            android:foregroundServiceType="mediaProjection|microphone|connectedDevice" />
 
         <service
             android:name=".service.Ctrl87TileService"

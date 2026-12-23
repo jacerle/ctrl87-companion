@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.jacerle.ctrl87.Ctrl87Application
+import io.github.jacerle.ctrl87.data.AudioCaptureSource
 import io.github.jacerle.ctrl87.data.SpectrumSettings
 import io.github.jacerle.ctrl87.protocol.BatteryStatus
 import io.github.jacerle.ctrl87.protocol.SpectrumStyle
@@ -91,6 +92,10 @@ class SpectrumViewModel(application: Application) : AndroidViewModel(application
 
     fun setGain(gain: Float) {
         viewModelScope.launch { app.settings.setGain(gain) }
+    }
+
+    fun setAudioSource(source: AudioCaptureSource) {
+        viewModelScope.launch { app.settings.setAudioSource(source) }
     }
 
     fun applyQuickScreenSleep(seconds: Int?) {

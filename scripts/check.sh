@@ -56,11 +56,12 @@ if not (ext_ids == prefs_ids == schema_ids):
 PY
 fi
 
-# Validate Android companion app script & protocol parity (opt-in full Gradle test+lint via CTRL87_CHECK_ANDROID=1).
+# Validate Android companion app script, protocol parity, and HID-keyboard UI guards.
+# Full Gradle test+lint auto-runs when android/ has uncommitted changes (override with CTRL87_CHECK_ANDROID=1|0).
 if [[ -d "${REPO_ROOT}/android" ]]; then
     bash -n "${REPO_ROOT}/scripts/android-gradle.sh"
     python3 - "${REPO_ROOT}" <<'PY'
-import pathlib, re, sys
+import pathlib, re, sys, xml.etree.ElementTree as ET
 
 root = pathlib.Path(sys.argv[1])
 rust = (root / "crates/ctrl87-core/src/spectrum.rs").read_text()
@@ -74,8 +75,36 @@ expected_cli = [rust_ids[k] for k in ("Vu", "Mirror", "Fire", "Scope", "Tunnel",
 actual_cli = [cli for _, cli in kt_entries]
 if actual_cli != expected_cli:
     sys.exit(f"Android SpectrumStyle cliId mismatch: rust={expected_cli}, android={actual_cli}")
+
+ns = "{http://schemas.android.com/apk/res/android}"
+manifest = ET.parse(root / "android/app/src/main/AndroidManifest.xml")
+main_act = next(
+    (el for el in manifest.findall(".//activity") if el.get(f"{ns}name") == ".MainActivity"),
+    None,
+)
+if main_act is None:
+    sys.exit("AndroidManifest.xml missing .MainActivity")
+cfg = set((main_act.get(f"{ns}configChanges") or "").split("|"))
+missing = {"keyboard", "keyboardHidden"} - cfg
+if missing:
+    sys.exit(f"AndroidManifest.xml .MainActivity android:configChanges missing {sorted(missing)} (recreates Activity on BT HID connect)")
+
+for kt_file in sorted((root / "android/app/src/main").rglob("*.kt")):
+    code = re.sub(r"/\*.*?\*/", "", kt_file.read_text(), flags=re.S)
+    code = re.sub(r"//.*", "", code)
+    if re.search(r"\bExposedDropdownMenuBox\b", code):
+        rel = kt_file.relative_to(root)
+        sys.exit(f"{rel}: use SelectorField instead of ExposedDropdownMenuBox (breaks with connected Bluetooth HID keyboards)")
 PY
-    if [[ "${CTRL87_CHECK_ANDROID:-0}" == "1" ]]; then
+    _run_android="${CTRL87_CHECK_ANDROID:-auto}"
+    if [[ "${_run_android}" == "auto" ]]; then
+        if command -v git >/dev/null 2>&1 && [[ -n "$(git -C "${REPO_ROOT}" status --porcelain -- android 2>/dev/null)" ]]; then
+            _run_android="1"
+        else
+            _run_android="0"
+        fi
+    fi
+    if [[ "${_run_android}" == "1" ]]; then
         "${SCRIPT_DIR}/android-gradle.sh" testDebugUnitTest lintDebug
     fi
 fi

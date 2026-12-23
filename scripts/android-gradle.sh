@@ -7,6 +7,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ANDROID_DIR="$REPO_ROOT/android"
 IMAGE_NAME="localhost/ctrl87-android-sdk:35"
 GRADLE_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/ctrl87-android-gradle"
+ANDROID_USER_HOME="${XDG_CACHE_HOME:-$HOME/.cache}/ctrl87-android-home"
 
 if command -v java >/dev/null 2>&1 \
     && [[ -n "${ANDROID_HOME:-}" ]] \
@@ -29,10 +30,11 @@ if ! podman image exists "$IMAGE_NAME"; then
     podman build -t "$IMAGE_NAME" "$ANDROID_DIR"
 fi
 
-mkdir -p "$GRADLE_CACHE"
+mkdir -p "$GRADLE_CACHE" "$ANDROID_USER_HOME"
 exec podman run --rm \
     -v "$ANDROID_DIR:/work:Z" \
     -v "$GRADLE_CACHE:/root/.gradle:Z" \
+    -v "$ANDROID_USER_HOME:/root/.android:Z" \
     -w /work \
     "$IMAGE_NAME" \
     gradle --no-daemon "$@"

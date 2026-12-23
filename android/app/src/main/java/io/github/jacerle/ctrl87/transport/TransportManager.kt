@@ -11,6 +11,7 @@ import android.content.IntentFilter
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
+import android.util.Log
 import io.github.jacerle.ctrl87.protocol.ProtocolException
 import io.github.jacerle.ctrl87.protocol.SpectrumMeta
 import io.github.jacerle.ctrl87.protocol.SpectrumStyle
@@ -39,6 +40,7 @@ data class BondedBleDevice(
  */
 class TransportManager(private val context: Context) {
     companion object {
+        private const val TAG = "TransportManager"
         const val ACTION_USB_PERMISSION = "io.github.jacerle.ctrl87.USB_PERMISSION"
     }
 
@@ -121,6 +123,7 @@ class TransportManager(private val context: Context) {
 
         result.fold(
             onSuccess = { transport ->
+                Log.i(TAG, "Connected via ${transport.kind}: ${transport.displayName}")
                 activeTransport = transport
                 val next = ConnectionState(
                     connected = true,
@@ -132,6 +135,7 @@ class TransportManager(private val context: Context) {
                 Result.success(next)
             },
             onFailure = { err ->
+                Log.w(TAG, "Connect ($preference) failed: ${err.message}", err)
                 val next = ConnectionState(
                     connected = false,
                     kind = null,

@@ -27,7 +27,7 @@ else
 fi
 
 echo "==> Building Flatpak with flatpak-builder…"
-flatpak-builder --user --force-clean --repo=flatpak-repo flatpak-build flatpak/io.github.jacerle.Ctrl87Flasher.yml
+flatpak-builder --user --force-clean --disable-rofiles-fuse --repo=flatpak-repo flatpak-build flatpak/io.github.jacerle.Ctrl87Flasher.yml
 
 echo "==> Creating single-file bundle: $OUT"
 flatpak build-bundle flatpak-repo "$OUT" "$APP_ID"

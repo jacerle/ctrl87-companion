@@ -31,8 +31,29 @@ if [[ -d "${_ext_dir}" ]]; then
         glib-compile-schemas --strict --dry-run "${_ext_dir}/schemas"
     fi
     if command -v node >/dev/null 2>&1; then
-        node --check "${_ext_dir}/extension.js"
+        for _js in "${_ext_dir}"/*.js; do
+            node --check "${_js}"
+        done
     fi
+    python3 - "${_ext_dir}" <<'PY'
+import ast, pathlib, re, sys, xml.etree.ElementTree as ET
+
+ext = pathlib.Path(sys.argv[1])
+def js_ids(name: str) -> list[str]:
+    text = (ext / name).read_text()
+    m = re.search(r"const STYLES\s*=\s*\[(.*?)\];", text, re.S)
+    assert m, f"STYLES array not found in {name}"
+    return re.findall(r"id:\s*'([^']+)'", m.group(1))
+
+ext_ids = js_ids("extension.js")
+prefs_ids = js_ids("prefs.js")
+tree = ET.parse(ext / "schemas/org.gnome.shell.extensions.ctrl87-spectrum.gschema.xml")
+key = tree.find(".//key[@name='visible-styles']/default")
+assert key is not None and key.text, "visible-styles default missing in gschema.xml"
+schema_ids = ast.literal_eval(key.text.strip())
+if not (ext_ids == prefs_ids == schema_ids):
+    sys.exit(f"GNOME extension style mismatch: extension={ext_ids}, prefs={prefs_ids}, schema={schema_ids}")
+PY
 fi
 
 # Verify workspace version, top AppStream <release>, and top CHANGELOG.md heading stay in sync.

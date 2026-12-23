@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Ctrl87</string>
+    <string name="tile_label">Ctrl87 Spectrum</string>
+    <string name="notif_channel_name">Live Audio Spectrum</string>
+    <string name="notif_channel_desc">Streams system audio spectrum to the Ctrl87 keyboard</string>
+</resources>

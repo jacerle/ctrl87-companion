@@ -56,6 +56,30 @@ if not (ext_ids == prefs_ids == schema_ids):
 PY
 fi
 
+# Validate Android companion app script & protocol parity (opt-in full Gradle test+lint via CTRL87_CHECK_ANDROID=1).
+if [[ -d "${REPO_ROOT}/android" ]]; then
+    bash -n "${REPO_ROOT}/scripts/android-gradle.sh"
+    python3 - "${REPO_ROOT}" <<'PY'
+import pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+rust = (root / "crates/ctrl87-core/src/spectrum.rs").read_text()
+kt = (root / "android/app/src/main/java/io/github/jacerle/ctrl87/protocol/SpectrumPacket.kt").read_text()
+
+rust_ids = dict(re.findall(r"Self::(\w+)\s*=>\s*\"([a-z]+)\"", rust))
+kt_entries = re.findall(r"id\s*=\s*(\d+),\s*cliId\s*=\s*\"([a-z]+)\"", kt)
+if len(kt_entries) != 7:
+    sys.exit(f"Android SpectrumStyle count mismatch: expected 7 canonical styles, found {len(kt_entries)}")
+expected_cli = [rust_ids[k] for k in ("Vu", "Mirror", "Fire", "Scope", "Tunnel", "Rain", "Rooster")]
+actual_cli = [cli for _, cli in kt_entries]
+if actual_cli != expected_cli:
+    sys.exit(f"Android SpectrumStyle cliId mismatch: rust={expected_cli}, android={actual_cli}")
+PY
+    if [[ "${CTRL87_CHECK_ANDROID:-0}" == "1" ]]; then
+        "${SCRIPT_DIR}/android-gradle.sh" testDebugUnitTest lintDebug
+    fi
+fi
+
 # Verify workspace version, top AppStream <release>, and top CHANGELOG.md heading stay in sync.
 _pkg_ver="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${REPO_ROOT}/Cargo.toml" | head -n1)"
 _meta_ver="$(sed -n 's/.*<release version="\([^"]*\)".*/\1/p' "${REPO_ROOT}/crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Flasher.metainfo.xml" | head -n1)"

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Ctrl87 USB CDC-ACM (0x1209:0x0001) -->
+    <usb-device vendor-id="4617" product-id="1" />
+    <!-- Ctrl87 2.4 GHz Dongle (0x36B0:0x2002) -->
+    <usb-device vendor-id="14000" product-id="8194" />
+</resources>

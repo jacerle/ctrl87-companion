@@ -8,3 +8,4 @@
 *.bin
 *.bin.sha256
 /work/
+/local-builds/

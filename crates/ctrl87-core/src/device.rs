@@ -302,11 +302,16 @@ fn console_lock_path() -> std::path::PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
         .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
-        .join("ctrl87-console.lock")
+        .join("ctrl87")
+        .join("console.lock")
 }
 
 fn open_console_lock_file() -> Option<std::fs::File> {
-    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(console_lock_path()).ok()
+    let path = console_lock_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).ok()
 }
 
 /// Cross-process advisory lock coordinating exclusive console queries (`AA C0` / CDC-ACM) with background

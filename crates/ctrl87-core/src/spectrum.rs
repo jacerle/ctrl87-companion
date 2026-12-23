@@ -31,7 +31,7 @@ const RF_CMD_SPECTRUM: u8 = 0xC1;
 /// Minimum interval between reconnect attempts when the keyboard is absent.
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 
-/// On-device bar palette style (`firmware/src/app/dotmatrix.rs`).
+/// On-device visualizer style (`firmware/src/app/spectrum_fx.rs`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SpectrumStyle {
@@ -42,13 +42,67 @@ pub enum SpectrumStyle {
     Theme = 1,
     /// Cyan → magenta → hot-pink synthwave gradient.
     Synth = 2,
+    /// Symmetrical Winamp-style mirror bars radiating from center.
+    Mirror = 3,
+    /// Audio-reactive upward fire heatmap.
+    Fire = 4,
+    /// Real-time 16-sample time-domain oscilloscope waveform.
+    Scope = 5,
+    /// Milkdrop-style concentric pulsing tunnel rings.
+    Tunnel = 6,
+    /// Audio-driven Matrix digital rain.
+    Rain = 7,
+    /// Hotline Miami Headbopper — Jacket (Rooster Mask) + Miami sunset equalizer.
+    Rooster = 8,
+    /// Hotline Miami Headbopper — Neon Shades + Miami sunset equalizer.
+    Shades = 9,
 }
 
 impl SpectrumStyle {
-    /// Wire style ID expected by the CTRL87 firmware (`0..=2`).
+    /// Wire style ID expected by the CTRL87 firmware (`0..=9`).
     #[must_use]
     pub const fn id(self) -> u8 {
         self as u8
+    }
+}
+
+/// Which LED surfaces render the live audio spectrum (`AA C1` flags bits 1–2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SpectrumTarget {
+    /// 16×12 dot-matrix display only (key backlights stay normal).
+    Screen,
+    /// 84 key backlights + 5 Esc logo LEDs only (Bank B artwork keeps playing on the screen).
+    Keys,
+    /// Both 16×12 display and 84 key backlights + 5 Esc logo LEDs.
+    #[default]
+    Both,
+}
+
+impl SpectrumTarget {
+    /// Wire target flags for `0xAA 0xC1` `request[3]` and USB `display spec`.
+    #[must_use]
+    pub const fn flags(self) -> u8 {
+        match self {
+            Self::Screen => 0x02,
+            Self::Keys => 0x04,
+            Self::Both => 0x06,
+        }
+    }
+}
+
+/// Extra per-frame audio telemetry carried in `AA C1` bytes `20..24` (`bass`, `mid`, `high`, `beat` in `0..=255`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpectrumMeta {
+    pub bass: u8,
+    pub mid: u8,
+    pub high: u8,
+    pub beat: u8,
+}
+
+impl SpectrumMeta {
+    #[must_use]
+    pub const fn to_bytes(self) -> [u8; 4] {
+        [self.bass, self.mid, self.high, self.beat]
     }
 }
 
@@ -67,8 +121,10 @@ pub enum SpectrumTransportMode {
 /// Configuration for [`run_spectrum`].
 #[derive(Debug, Clone)]
 pub struct SpectrumConfig {
-    /// Visual palette style.
+    /// Visual palette / animation style.
     pub style: SpectrumStyle,
+    /// Target LED surface (`Screen`, `Keys`, or `Both`).
+    pub target: SpectrumTarget,
     /// Transport selection mode.
     pub transport: SpectrumTransportMode,
     /// Target frame rate in Hz (clamped to `5..=50`).
@@ -85,6 +141,7 @@ impl Default for SpectrumConfig {
     fn default() -> Self {
         Self {
             style: SpectrumStyle::Vu,
+            target: SpectrumTarget::Both,
             transport: SpectrumTransportMode::Auto,
             fps: 30,
             gain: 1.0,
@@ -94,32 +151,45 @@ impl Default for SpectrumConfig {
     }
 }
 
-/// Format a USB CDC-ACM `display spec` command line for 16 bar levels (`0..=96`).
+/// Format a USB CDC-ACM `display spec` command line for 16 bar levels (`0..=96`), target flags, and telemetry.
 #[must_use]
-pub fn format_usb_command(style: SpectrumStyle, bars: &[u8; BANDS]) -> String {
+pub fn format_usb_command(
+    style: SpectrumStyle,
+    target: SpectrumTarget,
+    bars: &[u8; BANDS],
+    meta: SpectrumMeta,
+) -> String {
     use std::fmt::Write as _;
 
-    let mut cmd = String::with_capacity(48);
+    let mut cmd = String::with_capacity(64);
     let _ = write!(cmd, "display spec {} ", style.id());
     for &b in bars {
         let _ = write!(cmd, "{:02x}", b.min(MAX_LEVEL));
     }
-    cmd.push('\r');
+    let m = meta.to_bytes();
+    let _ = write!(cmd, " {:x} {:02x}{:02x}{:02x}{:02x}\r", target.flags(), m[0], m[1], m[2], m[3]);
     cmd
 }
 
 /// Encode a 33-byte hidraw report (`report_id = 0` + 32-byte `AA C1` vendor frame) for the 2.4 GHz dongle.
 #[must_use]
-pub fn encode_wireless_report(style: SpectrumStyle, bars: &[u8; BANDS], clear: bool) -> [u8; DONGLE_REPORT_LEN + 1] {
+pub fn encode_wireless_report(
+    style: SpectrumStyle,
+    target: SpectrumTarget,
+    bars: &[u8; BANDS],
+    meta: SpectrumMeta,
+    clear: bool,
+) -> [u8; DONGLE_REPORT_LEN + 1] {
     let mut pkt = [0u8; DONGLE_REPORT_LEN + 1];
     pkt[1] = RF_VENDOR_MAGIC;
     pkt[2] = RF_CMD_SPECTRUM;
     pkt[3] = style.id();
-    pkt[4] = u8::from(clear);
+    pkt[4] = if clear { 0x01 } else { target.flags() };
     if !clear {
         for (dst, &src) in pkt[5..21].iter_mut().zip(bars.iter()) {
             *dst = src.min(MAX_LEVEL);
         }
+        pkt[21..25].copy_from_slice(&meta.to_bytes());
     }
     pkt
 }
@@ -255,15 +325,21 @@ impl SpectrumLink {
         }
     }
 
-    fn send_bars(&mut self, style: SpectrumStyle, bars: &[u8; BANDS]) -> Result<()> {
+    fn send_frame(
+        &mut self,
+        style: SpectrumStyle,
+        target: SpectrumTarget,
+        bars: &[u8; BANDS],
+        meta: SpectrumMeta,
+    ) -> Result<()> {
         match self {
             Self::Usb(port) => {
                 let _ = port.clear(serialport::ClearBuffer::Input);
-                let cmd = format_usb_command(style, bars);
+                let cmd = format_usb_command(style, target, bars, meta);
                 port.write_all(cmd.as_bytes()).map_err(|e| Error::Usb(format!("writing spectrum over USB: {e}")))
             }
             Self::Wireless(dongle) => {
-                let report = encode_wireless_report(style, bars, false);
+                let report = encode_wireless_report(style, target, bars, meta, false);
                 dongle.write_raw(&report)
             }
         }
@@ -276,7 +352,13 @@ impl SpectrumLink {
                 let _ = port.clear(serialport::ClearBuffer::Input);
             }
             Self::Wireless(dongle) => {
-                let report = encode_wireless_report(SpectrumStyle::Vu, &[0; BANDS], true);
+                let report = encode_wireless_report(
+                    SpectrumStyle::Vu,
+                    SpectrumTarget::Both,
+                    &[0; BANDS],
+                    SpectrumMeta::default(),
+                    true,
+                );
                 let _ = dongle.write_raw(&report);
             }
         }
@@ -325,8 +407,27 @@ fn spawn_audio_capture(device: Option<&str>) -> Result<ChildGuard> {
     Ok(ChildGuard(child))
 }
 
-/// Run the live spectrum analyzer loop until `cancel` is triggered or audio capture ends.
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn sample_waveform(samples: &[i16; FFT_SIZE], gain: f32, scope_peak: &mut f32) -> [u8; BANDS] {
+    let mut max_abs = 0.0_f32;
+    for &s in samples {
+        let a = f32::from(s).abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    *scope_peak = max_abs.max(*scope_peak * 0.96).max(1200.0);
+    let mut wave = [MAX_LEVEL / 2; BANDS];
+    let step = FFT_SIZE / BANDS;
+    for (i, dst) in wave.iter_mut().enumerate() {
+        let v = (f32::from(samples[i * step]) * gain / *scope_peak).clamp(-1.0, 1.0);
+        *dst = ((v * 0.5 + 0.5) * f32::from(MAX_LEVEL)).round().clamp(0.0, f32::from(MAX_LEVEL)) as u8;
+    }
+    wave
+}
+
+/// Run the live spectrum analyzer loop until `cancel` is triggered or audio capture ends.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::too_many_lines)]
 pub fn run_spectrum(cfg: &SpectrumConfig, cancel: &CancelToken) -> Result<()> {
     let fps = u32::from(cfg.fps.clamp(5, 50));
     let frame_samples = ((SAMPLE_RATE / fps) as usize).max(FFT_SIZE);
@@ -343,9 +444,13 @@ pub fn run_spectrum(cfg: &SpectrumConfig, cancel: &CancelToken) -> Result<()> {
     let mut mags = [0.0f32; FFT_SIZE / 2];
     let mut smooth = [0.0f32; BANDS];
     let mut agc_ref = 0.08_f32;
+    let mut scope_peak = 2000.0_f32;
+    let mut bass_ema = 0.0_f32;
+    let mut beat_pulse = 0.0_f32;
     let mut silent_frames = 0u32;
     let mut active = false;
 
+    let yield_lock = device::SpectrumYieldLock::open();
     let mut link: Option<SpectrumLink> = SpectrumLink::connect(cfg.transport).ok();
     let mut last_attempt = Instant::now();
 
@@ -398,6 +503,30 @@ pub fn run_spectrum(cfg: &SpectrumConfig, cancel: &CancelToken) -> Result<()> {
             }
         }
 
+        let avg_range = |lo: usize, hi: usize| -> f32 {
+            let sum: f32 = smooth[lo..hi].iter().sum();
+            (sum / (hi - lo) as f32).clamp(0.0, 1.0)
+        };
+        let bass_f = avg_range(0, 4);
+        let mid_f = avg_range(4, 10);
+        let high_f = avg_range(10, 16);
+        bass_ema = bass_ema * 0.88 + bass_f * 0.12;
+        if bass_f > (bass_ema * 1.25 + 0.08) {
+            beat_pulse = 1.0;
+        } else {
+            beat_pulse *= 0.80;
+        }
+        let meta = SpectrumMeta {
+            bass: (bass_f * 255.0).round() as u8,
+            mid: (mid_f * 255.0).round() as u8,
+            high: (high_f * 255.0).round() as u8,
+            beat: (beat_pulse.clamp(0.0, 1.0) * 255.0).round() as u8,
+        };
+
+        // For Oscilloscope mode, replace the 16 payload bytes with 16 normalized time-domain samples centered at 48.
+        let payload =
+            if cfg.style == SpectrumStyle::Scope { sample_waveform(&samples, cfg.gain, &mut scope_peak) } else { bars };
+
         let should_send = if any_lit {
             silent_frames = 0;
             active = true;
@@ -421,11 +550,12 @@ pub fn run_spectrum(cfg: &SpectrumConfig, cancel: &CancelToken) -> Result<()> {
             link = SpectrumLink::connect(cfg.transport).ok();
         }
 
-        if let Some(conn) = link.as_mut()
-            && conn.send_bars(cfg.style, &bars).is_err()
-        {
-            link = None;
-            last_attempt = Instant::now();
+        if let Some(conn) = link.as_mut() {
+            // Yield cleanly whenever ctrl87-flasher or another CLI command holds ConsoleLock.
+            if let Some(Err(_)) = yield_lock.with_shared(|| conn.send_frame(cfg.style, cfg.target, &payload, meta)) {
+                link = None;
+                last_attempt = Instant::now();
+            }
         }
     }
 
@@ -477,19 +607,29 @@ mod tests {
         let mut bars = [0u8; BANDS];
         bars[0] = 255;
         bars[15] = 48;
+        let meta = SpectrumMeta { bass: 0xAA, mid: 0x55, high: 0x10, beat: 0xFF };
 
-        let usb = format_usb_command(SpectrumStyle::Synth, &bars);
-        assert!(usb.starts_with("display spec 2 60"));
-        assert!(usb.ends_with("30\r"));
-        assert_eq!(usb.len(), "display spec 2 ".len() + 32 + 1);
+        let usb = format_usb_command(SpectrumStyle::Rooster, SpectrumTarget::Both, &bars, meta);
+        assert!(usb.starts_with("display spec 8 60"));
+        assert!(usb.ends_with("30 6 aa5510ff\r"));
 
-        let rf = encode_wireless_report(SpectrumStyle::Theme, &bars, false);
-        assert_eq!(&rf[0..5], &[0x00, 0xAA, 0xC1, 1, 0]);
+        let rf = encode_wireless_report(SpectrumStyle::Theme, SpectrumTarget::Keys, &bars, meta, false);
+        assert_eq!(&rf[0..5], &[0x00, 0xAA, 0xC1, 1, 0x04]);
         assert_eq!(rf[5], MAX_LEVEL);
         assert_eq!(rf[20], 48);
+        assert_eq!(&rf[21..25], &[0xAA, 0x55, 0x10, 0xFF]);
 
-        let rf_clear = encode_wireless_report(SpectrumStyle::Vu, &bars, true);
+        let rf_clear = encode_wireless_report(SpectrumStyle::Vu, SpectrumTarget::Both, &bars, meta, true);
         assert_eq!(&rf_clear[0..5], &[0x00, 0xAA, 0xC1, 0, 1]);
-        assert!(rf_clear[5..21].iter().all(|&b| b == 0));
+        assert!(rf_clear[5..25].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn console_lock_yields_spectrum_while_held() {
+        let yield_lock = device::SpectrumYieldLock::open();
+        let exclusive = device::ConsoleLock::acquire_exclusive();
+        assert!(yield_lock.with_shared(|| 42).is_none());
+        drop(exclusive);
+        assert_eq!(yield_lock.with_shared(|| 42), Some(42));
     }
 }

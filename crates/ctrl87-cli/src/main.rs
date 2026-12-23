@@ -19,7 +19,7 @@ use ctrl87_core::config::{
 use ctrl87_core::flashmap::{self, BANK_A_IMAGE, BANK_B, Bank, FLASH_SIZE};
 use ctrl87_core::profile::Ctrl87;
 use ctrl87_core::releases::{self, DEFAULT_REPO, GitHubReleases, ReleaseSource};
-use ctrl87_core::spectrum::{self, SpectrumConfig, SpectrumStyle, SpectrumTransportMode};
+use ctrl87_core::spectrum::{self, SpectrumConfig, SpectrumStyle, SpectrumTarget, SpectrumTransportMode};
 use ctrl87_core::stage::{self, BootxZip, Cache, Container, NationalChipDownload, StageSource};
 use ctrl87_core::write::{self, WritePlan};
 use ctrl87_core::{device, ops, udev};
@@ -213,11 +213,14 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
-    /// Stream a live 16-band system audio spectrum analyzer to the CTRL87 dot-matrix display.
+    /// Stream a live 16-band system audio spectrum analyzer to the CTRL87 display and/or key backlights.
     Spectrum {
-        /// Bar palette style (`vu`, `synth`, or `theme`).
+        /// Visualizer style (`vu`, `synth`, `theme`, `mirror`, `fire`, `scope`, `tunnel`, `rain`, `rooster`, `shades`).
         #[arg(long, value_enum, default_value_t = CliSpectrumStyle::Vu)]
         style: CliSpectrumStyle,
+        /// Target LED surface (`screen`, `keys`, or `both`).
+        #[arg(long, value_enum, default_value_t = CliSpectrumTarget::Both)]
+        target: CliSpectrumTarget,
         /// Keyboard link (`auto`, `usb`, or `wireless`).
         #[arg(long, value_enum, default_value_t = CliSpectrumTransport::Auto)]
         transport: CliSpectrumTransport,
@@ -368,6 +371,13 @@ enum CliSpectrumStyle {
     Vu,
     Theme,
     Synth,
+    Mirror,
+    Fire,
+    Scope,
+    Tunnel,
+    Rain,
+    Rooster,
+    Shades,
 }
 
 impl From<CliSpectrumStyle> for SpectrumStyle {
@@ -376,6 +386,30 @@ impl From<CliSpectrumStyle> for SpectrumStyle {
             CliSpectrumStyle::Vu => Self::Vu,
             CliSpectrumStyle::Theme => Self::Theme,
             CliSpectrumStyle::Synth => Self::Synth,
+            CliSpectrumStyle::Mirror => Self::Mirror,
+            CliSpectrumStyle::Fire => Self::Fire,
+            CliSpectrumStyle::Scope => Self::Scope,
+            CliSpectrumStyle::Tunnel => Self::Tunnel,
+            CliSpectrumStyle::Rain => Self::Rain,
+            CliSpectrumStyle::Rooster => Self::Rooster,
+            CliSpectrumStyle::Shades => Self::Shades,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliSpectrumTarget {
+    Screen,
+    Keys,
+    Both,
+}
+
+impl From<CliSpectrumTarget> for SpectrumTarget {
+    fn from(value: CliSpectrumTarget) -> Self {
+        match value {
+            CliSpectrumTarget::Screen => Self::Screen,
+            CliSpectrumTarget::Keys => Self::Keys,
+            CliSpectrumTarget::Both => Self::Both,
         }
     }
 }
@@ -621,12 +655,19 @@ fn main() -> ExitCode {
         Command::Wireless { action } => wireless_cmd(action.unwrap_or(WirelessCommand::Status)),
         Command::Crash { clear } => crash_cmd(clear),
         Command::Keymap { reset, yes } => keymap_cmd(reset, yes),
-        Command::Spectrum { style, transport, fps, gain, floor_db, device, off } => {
+        Command::Spectrum { style, target, transport, fps, gain, floor_db, device, off } => {
             if off {
                 spectrum::clear_spectrum(transport.into()).map_err(Into::into)
             } else {
-                let cfg =
-                    SpectrumConfig { style: style.into(), transport: transport.into(), fps, gain, floor_db, device };
+                let cfg = SpectrumConfig {
+                    style: style.into(),
+                    target: target.into(),
+                    transport: transport.into(),
+                    fps,
+                    gain,
+                    floor_db,
+                    device,
+                };
                 spectrum::run_spectrum(&cfg, &CancelToken::new()).map_err(Into::into)
             }
         }

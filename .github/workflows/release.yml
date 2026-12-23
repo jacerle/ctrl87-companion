@@ -109,8 +109,37 @@ jobs:
             dist/*.flatpak
             dist/*.flatpak.sha256
 
+  gnome-extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install GLib schema compiler and zip
+        run: sudo apt-get update && sudo apt-get install -y libglib2.0-bin zip jq
+      - name: Package GNOME Shell extension zip
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          UUID="ctrl87-spectrum@jacerle.github.io"
+          STAGE="dist/ext-stage"
+          mkdir -p "${STAGE}"
+          cp -r "gnome-extension/${UUID}/." "${STAGE}/"
+          jq --arg v "${VER}" '. + {"version-name": $v}' "${STAGE}/metadata.json" > "${STAGE}/metadata.json.tmp"
+          mv "${STAGE}/metadata.json.tmp" "${STAGE}/metadata.json"
+          glib-compile-schemas "${STAGE}/schemas"
+          OUT="ctrl87-spectrum-${TAG}.shell-extension.zip"
+          (cd "${STAGE}" && zip -r "../${OUT}" .)
+          rm -rf "${STAGE}"
+          (cd dist && sha256sum "${OUT}" > "${OUT}.sha256")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gnome-extension
+          path: |
+            dist/*.shell-extension.zip
+            dist/*.shell-extension.zip.sha256
+
   publish:
-    needs: [verify-version, check, cli, flatpak]
+    needs: [verify-version, check, cli, flatpak, gnome-extension]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

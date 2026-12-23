@@ -7,11 +7,15 @@
     </key>
     <key name="style" type="s">
       <default>'vu'</default>
-      <summary>Bar palette style (vu, synth, theme)</summary>
+      <summary>Visualizer style (vu, synth, theme, mirror, fire, scope, tunnel, rain, rooster, shades)</summary>
     </key>
-    <key name="transport" type="s">
-      <default>'auto'</default>
-      <summary>Keyboard transport (auto, usb, wireless)</summary>
+    <key name="target" type="s">
+      <default>'both'</default>
+      <summary>Target LED surface (both, screen, keys)</summary>
+    </key>
+    <key name="sleep-timeout" type="s">
+      <default>'600'</default>
+      <summary>Last selected screen/key idle sleep timeout (120, 600, off)</summary>
     </key>
     <key name="binary-path" type="s">
       <default>''</default>

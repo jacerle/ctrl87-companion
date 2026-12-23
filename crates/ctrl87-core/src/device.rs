@@ -298,8 +298,72 @@ fn console_port() -> Result<String> {
     }
 }
 
+fn console_lock_path() -> std::path::PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+        .join("ctrl87-console.lock")
+}
+
+fn open_console_lock_file() -> Option<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(console_lock_path()).ok()
+}
+
+/// Cross-process advisory lock coordinating exclusive console queries (`AA C0` / CDC-ACM) with background
+/// fire-and-forget spectrum streaming (`AA C1` / `display spec`).
+pub(crate) struct ConsoleLock(Option<std::fs::File>);
+
+impl ConsoleLock {
+    /// Blocks until no spectrum frame or other console query is in flight, then holds an exclusive lock until dropped.
+    pub(crate) fn acquire_exclusive() -> Self {
+        let Some(file) = open_console_lock_file() else {
+            return Self(None);
+        };
+        let _ = file.lock();
+        Self(Some(file))
+    }
+}
+
+impl Drop for ConsoleLock {
+    fn drop(&mut self) {
+        if let Some(file) = &self.0 {
+            let _ = file.unlock();
+        }
+    }
+}
+
+/// Persistent lock handle used by `run_spectrum` to yield immediately whenever a console query holds [`ConsoleLock`].
+pub(crate) struct SpectrumYieldLock(Option<std::fs::File>);
+
+impl SpectrumYieldLock {
+    pub(crate) fn open() -> Self {
+        Self(open_console_lock_file())
+    }
+
+    /// Runs `f` while holding a shared lock, or returns `None` if an exclusive console query is active.
+    pub(crate) fn with_shared<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let Some(file) = &self.0 else {
+            return Some(f());
+        };
+        if file.try_lock_shared().is_err() {
+            return None;
+        }
+        let out = f();
+        let _ = file.unlock();
+        Some(out)
+    }
+}
+
 /// Active console transport: either direct USB CDC-ACM or tunneled over the 2.4 GHz dongle's `AA C0` vendor HID channel.
-pub(crate) enum ConsoleTransport {
+///
+/// Holds an exclusive [`ConsoleLock`] for its lifetime so background `ctrl87 spectrum` processes pause streaming while
+/// console commands execute.
+pub(crate) struct ConsoleTransport {
+    kind: ConsoleTransportKind,
+    _lock: ConsoleLock,
+}
+
+enum ConsoleTransportKind {
     Serial(Box<dyn serialport::SerialPort>),
     Dongle(DongleConsole),
 }
@@ -474,10 +538,11 @@ pub(crate) fn open_serial_console() -> Result<Box<dyn serialport::SerialPort>> {
 }
 
 pub(crate) fn open_console() -> Result<ConsoleTransport> {
+    let lock = ConsoleLock::acquire_exclusive();
     match open_serial_console() {
-        Ok(port) => Ok(ConsoleTransport::Serial(port)),
+        Ok(port) => Ok(ConsoleTransport { kind: ConsoleTransportKind::Serial(port), _lock: lock }),
         Err(e @ (Error::UsbPermission(_) | Error::SeveralDevices)) => Err(e),
-        Err(_) => Ok(ConsoleTransport::Dongle(open_dongle_console()?)),
+        Err(_) => Ok(ConsoleTransport { kind: ConsoleTransportKind::Dongle(open_dongle_console()?), _lock: lock }),
     }
 }
 
@@ -486,8 +551,8 @@ pub(crate) fn console_query<T>(
     cmd: &str,
     parse: impl Fn(&str) -> Option<T>,
 ) -> Result<Option<T>> {
-    match port {
-        ConsoleTransport::Serial(serial) => {
+    match &mut port.kind {
+        ConsoleTransportKind::Serial(serial) => {
             let _ = serial.clear(serialport::ClearBuffer::Input);
             serial.write_all(cmd.as_bytes()).map_err(|e| Error::Usb(format!("console: {e}")))?;
             let deadline = Instant::now() + CONSOLE_REPLY;
@@ -505,7 +570,7 @@ pub(crate) fn console_query<T>(
             }
             Ok(None)
         }
-        ConsoleTransport::Dongle(dongle) => {
+        ConsoleTransportKind::Dongle(dongle) => {
             let text = dongle.query(cmd, DONGLE_CONSOLE_REPLY, |_| false)?;
             Ok(parse(&text))
         }
@@ -523,8 +588,8 @@ pub(crate) fn console_query_text(
     is_complete: impl Fn(&str) -> bool,
     allow_disconnect: bool,
 ) -> Result<String> {
-    match port {
-        ConsoleTransport::Serial(serial) => {
+    match &mut port.kind {
+        ConsoleTransportKind::Serial(serial) => {
             const IDLE_DONE: Duration = Duration::from_millis(200);
             let _ = serial.clear(serialport::ClearBuffer::Input);
             serial.write_all(cmd.as_bytes()).map_err(|e| Error::Usb(format!("console: {e}")))?;
@@ -557,18 +622,20 @@ pub(crate) fn console_query_text(
             }
             Ok(String::from_utf8_lossy(&text).into_owned())
         }
-        ConsoleTransport::Dongle(dongle) => dongle.query(cmd, DONGLE_CONSOLE_REPLY, |_| false),
+        ConsoleTransportKind::Dongle(dongle) => dongle.query(cmd, DONGLE_CONSOLE_REPLY, |_| false),
     }
 }
 
 /// Asks the USB console's `info` for the version (its version line is `<version>; sysclk …` or `<version>; stack …`).
 fn console_version() -> Result<Option<String>> {
-    let mut port = ConsoleTransport::Serial(open_serial_console()?);
+    let lock = ConsoleLock::acquire_exclusive();
+    let mut port = ConsoleTransport { kind: ConsoleTransportKind::Serial(open_serial_console()?), _lock: lock };
     console_query(&mut port, "info\r", parse_info_version)
 }
 
 /// Probes the 2.4 GHz dongle's `AA C0` tunnel with `info` to see if a paired Ctrl87 keyboard is reachable.
 fn dongle_console_version() -> Result<Option<String>> {
+    let _lock = ConsoleLock::acquire_exclusive();
     let dongle = open_dongle_console()?;
     let text = dongle.query("info\r", DONGLE_DETECT_REPLY, |s| s.contains('\n') && parse_info_version(s).is_some())?;
     Ok(parse_info_version(&text))

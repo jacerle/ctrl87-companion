@@ -11,12 +11,25 @@ const STYLES = [
     {id: 'vu', label: 'VU Meter'},
     {id: 'synth', label: 'Synthwave'},
     {id: 'theme', label: 'Keyboard Theme'},
+    {id: 'mirror', label: 'Winamp Mirror'},
+    {id: 'fire', label: 'Audio Fire'},
+    {id: 'scope', label: 'Oscilloscope'},
+    {id: 'tunnel', label: 'Milkdrop Tunnel'},
+    {id: 'rain', label: 'Matrix Rain'},
+    {id: 'rooster', label: 'Hotline: Rooster'},
+    {id: 'shades', label: 'Hotline: Neon Shades'},
 ];
 
-const TRANSPORTS = [
-    {id: 'auto', label: 'Auto (USB → 2.4 GHz)'},
-    {id: 'usb', label: 'USB only'},
-    {id: 'wireless', label: '2.4 GHz dongle only'},
+const TARGETS = [
+    {id: 'both', label: 'Both (Screen + Keys)'},
+    {id: 'screen', label: 'Screen Only'},
+    {id: 'keys', label: 'Keys Only'},
+];
+
+const SLEEP_PRESETS = [
+    {id: '120', label: '2 minutes'},
+    {id: '600', label: '10 minutes'},
+    {id: 'off', label: 'Never (∞)'},
 ];
 
 function resolveBinary(settings) {
@@ -43,9 +56,10 @@ class SpectrumMenuToggle extends QuickSettings.QuickMenuToggle {
         this._settings = settings;
         this._callbacks = callbacks;
         this._styleItems = new Map();
-        this._transportItems = new Map();
+        this._targetItems = new Map();
+        this._sleepItems = new Map();
 
-        this.menu.setHeader('audio-x-generic-symbolic', 'CTRL87 Audio Spectrum', '16×12 dot-matrix visualizer');
+        this.menu.setHeader('audio-x-generic-symbolic', 'CTRL87 Audio Spectrum', '16×12 screen & per-key visualizer');
 
         const styleSection = new PopupMenu.PopupMenuSection();
         for (const s of STYLES) {
@@ -62,21 +76,35 @@ class SpectrumMenuToggle extends QuickSettings.QuickMenuToggle {
             this._styleItems.set(s.id, item);
         }
         this.menu.addMenuItem(styleSection);
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Target'));
 
-        const transportSection = new PopupMenu.PopupMenuSection();
-        for (const t of TRANSPORTS) {
+        const targetSection = new PopupMenu.PopupMenuSection();
+        for (const t of TARGETS) {
             const item = new PopupMenu.PopupMenuItem(t.label);
             item.connect('activate', () => {
-                this._settings.set_string('transport', t.id);
+                this._settings.set_string('target', t.id);
                 if (this._settings.get_boolean('enabled'))
                     this._callbacks.onRestart();
                 this.syncFromSettings();
             });
-            transportSection.addMenuItem(item);
-            this._transportItems.set(t.id, item);
+            targetSection.addMenuItem(item);
+            this._targetItems.set(t.id, item);
         }
-        this.menu.addMenuItem(transportSection);
+        this.menu.addMenuItem(targetSection);
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Screen Sleep'));
+
+        const sleepSection = new PopupMenu.PopupMenuSection();
+        for (const p of SLEEP_PRESETS) {
+            const item = new PopupMenu.PopupMenuItem(p.label);
+            item.connect('activate', () => {
+                this._settings.set_string('sleep-timeout', p.id);
+                this._callbacks.onSetSleep(p.id);
+                this.syncFromSettings();
+            });
+            sleepSection.addMenuItem(item);
+            this._sleepItems.set(p.id, item);
+        }
+        this.menu.addMenuItem(sleepSection);
 
         this.connect('clicked', () => {
             this._settings.set_boolean('enabled', this.checked);
@@ -93,7 +121,8 @@ class SpectrumMenuToggle extends QuickSettings.QuickMenuToggle {
     syncFromSettings() {
         const enabled = this._settings.get_boolean('enabled');
         const styleId = this._settings.get_string('style');
-        const transportId = this._settings.get_string('transport');
+        const targetId = this._settings.get_string('target');
+        const sleepId = this._settings.get_string('sleep-timeout');
 
         this.checked = enabled;
         const styleMeta = STYLES.find(s => s.id === styleId) ?? STYLES[0];
@@ -101,8 +130,10 @@ class SpectrumMenuToggle extends QuickSettings.QuickMenuToggle {
 
         for (const [id, item] of this._styleItems)
             item.setOrnament(id === styleId ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
-        for (const [id, item] of this._transportItems)
-            item.setOrnament(id === transportId ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
+        for (const [id, item] of this._targetItems)
+            item.setOrnament(id === targetId ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
+        for (const [id, item] of this._sleepItems)
+            item.setOrnament(id === sleepId ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
     }
 });
 
@@ -136,6 +167,7 @@ export default class Ctrl87SpectrumExtension extends Extension {
                 this._stopWorker(false);
                 this._startWorker();
             },
+            onSetSleep: timeout => this._setSleepTimeout(timeout),
         });
         Main.panel.statusArea.quickSettings.addExternalIndicator(this._indicator);
 
@@ -152,12 +184,27 @@ export default class Ctrl87SpectrumExtension extends Extension {
         this._settings = null;
     }
 
+    _setSleepTimeout(timeout) {
+        if (!this._settings)
+            return;
+        const bin = resolveBinary(this._settings);
+        const argv = [bin, 'config', 'power', '--off-after', timeout];
+        try {
+            Gio.Subprocess.new(
+                argv,
+                Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE,
+            );
+        } catch (e) {
+            console.error(`ctrl87-spectrum: failed to run ${argv.join(' ')}: ${e}`);
+        }
+    }
+
     _startWorker() {
         this._stopWorker(false);
         const bin = resolveBinary(this._settings);
         const style = this._settings.get_string('style') || 'vu';
-        const transport = this._settings.get_string('transport') || 'auto';
-        const argv = [bin, 'spectrum', '--style', style, '--transport', transport];
+        const target = this._settings.get_string('target') || 'both';
+        const argv = [bin, 'spectrum', '--style', style, '--target', target, '--transport', 'auto'];
 
         try {
             const proc = Gio.Subprocess.new(argv, Gio.SubprocessFlags.NONE);
@@ -195,10 +242,9 @@ export default class Ctrl87SpectrumExtension extends Extension {
         }
         if (clearDisplay && this._settings) {
             const bin = resolveBinary(this._settings);
-            const transport = this._settings.get_string('transport') || 'auto';
             try {
                 Gio.Subprocess.new(
-                    [bin, 'spectrum', '--off', '--transport', transport],
+                    [bin, 'spectrum', '--off', '--transport', 'auto'],
                     Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE,
                 );
             } catch (_e) {

@@ -30,6 +30,9 @@ if [[ -d "${_ext_dir}" ]]; then
     if command -v glib-compile-schemas >/dev/null 2>&1; then
         glib-compile-schemas --strict --dry-run "${_ext_dir}/schemas"
     fi
+    if command -v node >/dev/null 2>&1; then
+        node --check "${_ext_dir}/extension.js"
+    fi
 fi
 
 # Verify workspace version, top AppStream <release>, and top CHANGELOG.md heading stay in sync.

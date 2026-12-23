@@ -96,6 +96,10 @@ pub struct ConfigView {
     spin_active: Cell<[bool; SPIN_COUNT]>,
     pending_debounces: Cell<u32>,
 
+    // Loading indicator shown while reading live keyboard configuration
+    loading_group: adw::PreferencesGroup,
+    loading_spinner: gtk4::Spinner,
+
     // Battery & Wireless (Issue #6)
     battery_row: adw::ActionRow,
     battery_icon: gtk4::Image,
@@ -169,6 +173,16 @@ impl ConfigView {
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn new(parent: &adw::ApplicationWindow, tx: Sender<UiEvent>, on_toast: Rc<dyn Fn(&str)>) -> Rc<Self> {
+        // --- Loading status group ---
+        let loading_spinner = gtk4::Spinner::builder().spinning(true).valign(gtk4::Align::Center).build();
+        let loading_row = adw::ActionRow::builder()
+            .title("Reading keyboard settings…")
+            .subtitle("Waiting for keyboard console response")
+            .build();
+        loading_row.add_prefix(&loading_spinner);
+        let loading_group = adw::PreferencesGroup::new();
+        loading_group.add(&loading_row);
+
         // --- Battery & Wireless group (Issue #6) ---
         let battery_icon =
             gtk4::Image::builder().icon_name("battery-missing-symbolic").valign(gtk4::Align::Center).build();
@@ -447,6 +461,7 @@ impl ConfigView {
         maint_group.add(&keymap_reset_row);
 
         let root = adw::PreferencesPage::new();
+        root.add(&loading_group);
         root.add(&wireless_group);
         root.add(&display_group);
         root.add(&logo_group);
@@ -471,6 +486,8 @@ impl ConfigView {
             spin_gens: Cell::new([0; SPIN_COUNT]),
             spin_active: Cell::new([false; SPIN_COUNT]),
             pending_debounces: Cell::new(0),
+            loading_group,
+            loading_spinner,
             battery_row,
             battery_icon,
             battery_refresh_btn,
@@ -1664,11 +1681,16 @@ impl ConfigView {
 
     #[allow(clippy::too_many_lines)]
     fn sync_ui(&self) {
-        let controls =
-            ConfigControlsState::from_state(&self.state.borrow(), self.remembered.get(), self.global_busy.get());
+        let state = self.state.borrow();
+        let is_loading = matches!(&*state, ConfigViewState::Loading);
+        let controls = ConfigControlsState::from_state(&state, self.remembered.get(), self.global_busy.get());
+        drop(state);
         let spin_active = self.spin_active.get();
 
         self.updating_controls.set(true);
+
+        self.loading_group.set_visible(is_loading);
+        self.loading_spinner.set_spinning(is_loading);
 
         // Battery & Wireless
         self.battery_icon.set_icon_name(Some(controls.battery.icon_name));

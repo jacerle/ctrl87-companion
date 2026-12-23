@@ -14,6 +14,7 @@ finish-args:
   - --device=all
   - --filesystem=xdg-pictures:ro
   - --filesystem=xdg-data/backgrounds:ro
+  - --filesystem=xdg-config/ctrl87-flasher:create
   - --filesystem=xdg-run/ctrl87:create
 
 build-options:

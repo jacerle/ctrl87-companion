@@ -8,17 +8,21 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as QuickSettings from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
 const STYLES = [
-    {id: 'vu', label: 'VU Meter'},
-    {id: 'synth', label: 'Synthwave'},
-    {id: 'theme', label: 'Keyboard Theme'},
+    {id: 'vu', label: 'Spectrum Bars'},
     {id: 'mirror', label: 'Winamp Mirror'},
     {id: 'fire', label: 'Audio Fire'},
     {id: 'scope', label: 'Oscilloscope'},
-    {id: 'tunnel', label: 'Milkdrop Tunnel'},
+    {id: 'tunnel', label: 'Milkdrop'},
     {id: 'rain', label: 'Matrix Rain'},
-    {id: 'rooster', label: 'Hotline: Rooster'},
-    {id: 'shades', label: 'Hotline: Neon Shades'},
+    {id: 'headbopper', label: 'Headbopper'},
 ];
+
+const LEGACY_STYLE_MAP = {
+    synth: 'vu',
+    theme: 'vu',
+    rooster: 'headbopper',
+    shades: 'headbopper',
+};
 
 const TARGETS = [
     {id: 'both', label: 'Both (Screen + Keys)'},
@@ -31,6 +35,11 @@ const SLEEP_PRESETS = [
     {id: '600', label: '10 minutes'},
     {id: 'off', label: 'Never (∞)'},
 ];
+
+function normalizeStyleId(id) {
+    const mapped = LEGACY_STYLE_MAP[id] ?? id;
+    return STYLES.some(s => s.id === mapped) ? mapped : STYLES[0].id;
+}
 
 function resolveBinary(settings) {
     const configured = settings.get_string('binary-path').trim();
@@ -61,21 +70,8 @@ class SpectrumMenuToggle extends QuickSettings.QuickMenuToggle {
 
         this.menu.setHeader('audio-x-generic-symbolic', 'CTRL87 Audio Spectrum', '16×12 screen & per-key visualizer');
 
-        const styleSection = new PopupMenu.PopupMenuSection();
-        for (const s of STYLES) {
-            const item = new PopupMenu.PopupMenuItem(s.label);
-            item.connect('activate', () => {
-                this._settings.set_string('style', s.id);
-                if (!this._settings.get_boolean('enabled'))
-                    this._settings.set_boolean('enabled', true);
-                else
-                    this._callbacks.onRestart();
-                this.syncFromSettings();
-            });
-            styleSection.addMenuItem(item);
-            this._styleItems.set(s.id, item);
-        }
-        this.menu.addMenuItem(styleSection);
+        this._styleSection = new PopupMenu.PopupMenuSection();
+        this.menu.addMenuItem(this._styleSection);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Target'));
 
         const targetSection = new PopupMenu.PopupMenuSection();
@@ -115,12 +111,41 @@ class SpectrumMenuToggle extends QuickSettings.QuickMenuToggle {
             this.syncFromSettings();
         });
 
+        this._visibleChangedId = this._settings.connect('changed::visible-styles', () => {
+            this._rebuildStyleMenu();
+        });
+
+        this._rebuildStyleMenu();
+    }
+
+    _rebuildStyleMenu() {
+        this._styleSection.removeAll();
+        this._styleItems.clear();
+
+        const visible = new Set(this._settings.get_strv('visible-styles'));
+        const shown = STYLES.filter(s => visible.has(s.id));
+        const list = shown.length > 0 ? shown : [STYLES[0]];
+
+        for (const s of list) {
+            const item = new PopupMenu.PopupMenuItem(s.label);
+            item.connect('activate', () => {
+                this._settings.set_string('style', s.id);
+                if (!this._settings.get_boolean('enabled'))
+                    this._settings.set_boolean('enabled', true);
+                else
+                    this._callbacks.onRestart();
+                this.syncFromSettings();
+            });
+            this._styleSection.addMenuItem(item);
+            this._styleItems.set(s.id, item);
+        }
+
         this.syncFromSettings();
     }
 
     syncFromSettings() {
         const enabled = this._settings.get_boolean('enabled');
-        const styleId = this._settings.get_string('style');
+        const styleId = normalizeStyleId(this._settings.get_string('style'));
         const targetId = this._settings.get_string('target');
         const sleepId = this._settings.get_string('sleep-timeout');
 
@@ -134,6 +159,14 @@ class SpectrumMenuToggle extends QuickSettings.QuickMenuToggle {
             item.setOrnament(id === targetId ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
         for (const [id, item] of this._sleepItems)
             item.setOrnament(id === sleepId ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
+    }
+
+    destroy() {
+        if (this._visibleChangedId) {
+            this._settings.disconnect(this._visibleChangedId);
+            this._visibleChangedId = 0;
+        }
+        super.destroy();
     }
 });
 
@@ -159,6 +192,12 @@ export default class Ctrl87SpectrumExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
         this._proc = null;
+
+        // Migrate any legacy style ID stored in GSettings (e.g. synth/theme/rooster/shades).
+        const storedStyle = this._settings.get_string('style');
+        const normalizedStyle = normalizeStyleId(storedStyle);
+        if (storedStyle !== normalizedStyle)
+            this._settings.set_string('style', normalizedStyle);
 
         this._indicator = new SpectrumIndicator(this._settings, {
             onStart: () => this._startWorker(),
@@ -202,7 +241,7 @@ export default class Ctrl87SpectrumExtension extends Extension {
     _startWorker() {
         this._stopWorker(false);
         const bin = resolveBinary(this._settings);
-        const style = this._settings.get_string('style') || 'vu';
+        const style = normalizeStyleId(this._settings.get_string('style'));
         const target = this._settings.get_string('target') || 'both';
         const argv = [bin, 'spectrum', '--style', style, '--target', target, '--transport', 'auto'];
 

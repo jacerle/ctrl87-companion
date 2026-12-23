@@ -7,7 +7,11 @@
     </key>
     <key name="style" type="s">
       <default>'vu'</default>
-      <summary>Visualizer style (vu, synth, theme, mirror, fire, scope, tunnel, rain, rooster, shades)</summary>
+      <summary>Visualizer style (vu, mirror, fire, scope, tunnel, rain, headbopper)</summary>
+    </key>
+    <key name="visible-styles" type="as">
+      <default>['vu', 'mirror', 'fire', 'scope', 'tunnel', 'rain', 'headbopper']</default>
+      <summary>Visualizations shown in the Quick Settings dropdown menu</summary>
     </key>
     <key name="target" type="s">
       <default>'both'</default>

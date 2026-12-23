@@ -1,7 +1,7 @@
 {
   "uuid": "ctrl87-spectrum@jacerle.github.io",
   "name": "CTRL87 Audio Spectrum",
-  "description": "Quick Settings toggle for the Focus Lab CTRL87 live audio spectrum analyzer (16x12 screen & per-key RGB, 10 visualizer styles, and auto-sleep timer).",
+  "description": "Quick Settings toggle for the Focus Lab CTRL87 live audio spectrum analyzer (16x12 screen & per-key RGB, customizable visualizer list, and auto-sleep timer).",
   "shell-version": ["47", "48", "49", "50", "51"],
   "settings-schema": "org.gnome.shell.extensions.ctrl87-spectrum",
   "url": "https://github.com/jacerle/ctrl87-flasher"

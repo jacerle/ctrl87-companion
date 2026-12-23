@@ -16,6 +16,7 @@ use ctrl87_core::assets::display::{COLS, ROWS};
 use ctrl87_core::assets::extractor::ExtractorRegistry;
 use ctrl87_core::assets::media::MediaImportOptions;
 use ctrl87_core::assets::recolor::{ColorOverride, RecolorMode, extract_wallpaper_accent_file};
+use ctrl87_core::spectrum::{SpectrumStyle, SpectrumThemeConfig};
 use gtk4::{gdk, gio, glib};
 use libadwaita as adw;
 use libadwaita::prelude::*;
@@ -201,10 +202,46 @@ impl AssetManager {
         slot_list.set_placeholder(Some(&empty_slots_label));
         slots_group.add(&slot_list);
 
+        // --- Audio Visualizations group ---
+        let spectrum_group = adw::PreferencesGroup::builder()
+            .title("Audio Visualizations")
+            .description(
+                "Choose the colour theme or character for each live audio spectrum visualizer. \
+                 Changes apply live while streaming via the CLI or GNOME Quick Settings extension.",
+            )
+            .build();
+        let spectrum_themes = Rc::new(RefCell::new(SpectrumThemeConfig::load_default()));
+        for &style in &SpectrumStyle::CANONICAL {
+            let model = gtk4::StringList::new(style.themes());
+            let selected = u32::from(spectrum_themes.borrow().theme_for(style));
+            let row = adw::ComboRow::builder()
+                .title(style.label())
+                .subtitle(style.description())
+                .model(&model)
+                .selected(selected)
+                .build();
+            let themes_ref = Rc::clone(&spectrum_themes);
+            let show_error = Rc::clone(&callbacks.show_error);
+            row.connect_selected_notify(move |combo| {
+                #[allow(clippy::cast_possible_truncation)]
+                let idx = combo.selected() as u8;
+                let mut cfg = themes_ref.borrow_mut();
+                if cfg.theme_for(style) == idx {
+                    return;
+                }
+                cfg.set_theme(style, idx);
+                if let Err(err) = cfg.save_default() {
+                    show_error(&err);
+                }
+            });
+            spectrum_group.add(&row);
+        }
+
         let list_prefs = adw::PreferencesPage::new();
         list_prefs.add(&library_group);
         list_prefs.add(&budget_group);
         list_prefs.add(&slots_group);
+        list_prefs.add(&spectrum_group);
 
         let list_page = adw::NavigationPage::builder().tag(PAGE_TAG_LIST).title("Assets").child(&list_prefs).build();
 

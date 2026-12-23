@@ -215,9 +215,12 @@ enum Command {
     },
     /// Stream a live 16-band system audio spectrum analyzer to the CTRL87 display and/or key backlights.
     Spectrum {
-        /// Visualizer style (`vu`, `synth`, `theme`, `mirror`, `fire`, `scope`, `tunnel`, `rain`, `rooster`, `shades`).
+        /// Visualizer style (`vu`, `mirror`, `fire`, `scope`, `tunnel`, `rain`, `headbopper`; legacy aliases `synth`, `theme`, `rooster`, `shades`).
         #[arg(long, value_enum, default_value_t = CliSpectrumStyle::Vu)]
         style: CliSpectrumStyle,
+        /// Override colour theme / character index (`0..=15`; omit to use and hot-reload the Flasher app's `spectrum.json`).
+        #[arg(long)]
+        theme: Option<u8>,
         /// Target LED surface (`screen`, `keys`, or `both`).
         #[arg(long, value_enum, default_value_t = CliSpectrumTarget::Both)]
         target: CliSpectrumTarget,
@@ -368,6 +371,7 @@ enum CliEncoding {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum CliSpectrumStyle {
+    #[value(alias = "bars")]
     Vu,
     Theme,
     Synth,
@@ -376,7 +380,8 @@ enum CliSpectrumStyle {
     Scope,
     Tunnel,
     Rain,
-    Rooster,
+    #[value(alias = "rooster")]
+    Headbopper,
     Shades,
 }
 
@@ -391,7 +396,7 @@ impl From<CliSpectrumStyle> for SpectrumStyle {
             CliSpectrumStyle::Scope => Self::Scope,
             CliSpectrumStyle::Tunnel => Self::Tunnel,
             CliSpectrumStyle::Rain => Self::Rain,
-            CliSpectrumStyle::Rooster => Self::Rooster,
+            CliSpectrumStyle::Headbopper => Self::Rooster,
             CliSpectrumStyle::Shades => Self::Shades,
         }
     }
@@ -655,12 +660,13 @@ fn main() -> ExitCode {
         Command::Wireless { action } => wireless_cmd(action.unwrap_or(WirelessCommand::Status)),
         Command::Crash { clear } => crash_cmd(clear),
         Command::Keymap { reset, yes } => keymap_cmd(reset, yes),
-        Command::Spectrum { style, target, transport, fps, gain, floor_db, device, off } => {
+        Command::Spectrum { style, theme, target, transport, fps, gain, floor_db, device, off } => {
             if off {
                 spectrum::clear_spectrum(transport.into()).map_err(Into::into)
             } else {
                 let cfg = SpectrumConfig {
                     style: style.into(),
+                    theme,
                     target: target.into(),
                     transport: transport.into(),
                     fps,

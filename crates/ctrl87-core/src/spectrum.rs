@@ -10,9 +10,13 @@
 //! the transport drops cleanly and retries automatically every 2 seconds.
 
 use std::f32::consts::TAU;
+use std::fs;
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde::{Deserialize, Serialize};
 
 use crate::api::CancelToken;
 use crate::device::{self, DONGLE_REPORT_LEN, DongleConsole, RF_VENDOR_MAGIC};
@@ -59,10 +63,172 @@ pub enum SpectrumStyle {
 }
 
 impl SpectrumStyle {
+    /// Canonical list of distinct audio visualizations (eliminating colour-only duplicates).
+    pub const CANONICAL: [Self; 7] =
+        [Self::Vu, Self::Mirror, Self::Fire, Self::Scope, Self::Tunnel, Self::Rain, Self::Rooster];
+
     /// Wire style ID expected by the CTRL87 firmware (`0..=9`).
     #[must_use]
     pub const fn id(self) -> u8 {
         self as u8
+    }
+
+    /// Stable CLI / GSettings identifier for this visualization.
+    #[must_use]
+    pub const fn cli_id(self) -> &'static str {
+        match self {
+            Self::Vu => "vu",
+            Self::Theme => "theme",
+            Self::Synth => "synth",
+            Self::Mirror => "mirror",
+            Self::Fire => "fire",
+            Self::Scope => "scope",
+            Self::Tunnel => "tunnel",
+            Self::Rain => "rain",
+            Self::Rooster => "headbopper",
+            Self::Shades => "shades",
+        }
+    }
+
+    /// Display name shown in the Flasher app and GNOME Quick Settings.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Vu => "Spectrum Bars",
+            Self::Theme => "Keyboard Theme",
+            Self::Synth => "Synthwave",
+            Self::Mirror => "Winamp Mirror",
+            Self::Fire => "Audio Fire",
+            Self::Scope => "Oscilloscope",
+            Self::Tunnel => "Milkdrop",
+            Self::Rain => "Matrix Rain",
+            Self::Rooster => "Headbopper",
+            Self::Shades => "Neon Shades",
+        }
+    }
+
+    /// Short description shown in the Flasher app Assets section.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Vu | Self::Theme | Self::Synth => "Classic 16-band vertical bar analyzer with peak caps",
+            Self::Mirror => "Symmetrical Winamp-style bars radiating from center",
+            Self::Fire => "Audio-reactive upward flame heatmap",
+            Self::Scope => "2-pixel-wide real-time time-domain waveform",
+            Self::Tunnel => "Beat-triggered shockwave rings and audio-warped plasma",
+            Self::Rain => "Audio-driven digital rain streaks",
+            Self::Rooster | Self::Shades => "Rhythm-bobbing Hotline Miami character head",
+        }
+    }
+
+    /// Ordered colour-theme (or character) labels for this visualization (`0..N`).
+    #[must_use]
+    pub const fn themes(self) -> &'static [&'static str] {
+        match self {
+            Self::Vu | Self::Theme | Self::Synth => &["Classic VU", "Synthwave", "Keyboard Theme", "Ocean", "Sunset"],
+            Self::Mirror => &["Rainbow", "Synthwave", "Classic VU", "Ocean", "Keyboard Theme"],
+            Self::Fire => &["Classic Fire", "Blue Plasma", "Toxic Green", "Synthwave", "Keyboard Theme"],
+            Self::Scope => &["Cyan CRT", "Green Phosphor", "Synthwave", "Amber CRT", "Keyboard Theme"],
+            Self::Tunnel => &["Psychedelic Rainbow", "Synthwave", "Sunset Plasma", "Ocean", "Keyboard Theme"],
+            Self::Rain => &["Matrix Green", "Cyber Cyan", "Red Alert", "Synthwave", "Keyboard Theme"],
+            Self::Rooster | Self::Shades => &["Rooster Mask", "Neon Shades"],
+        }
+    }
+}
+
+/// Persisted per-visualization colour theme selections shared between `ctrl87-flasher` and `ctrl87 spectrum`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpectrumThemeConfig {
+    pub vu: u8,
+    pub mirror: u8,
+    pub fire: u8,
+    pub scope: u8,
+    pub tunnel: u8,
+    pub rain: u8,
+    pub headbopper: u8,
+}
+
+impl SpectrumThemeConfig {
+    /// Default config file path shared between host CLI and Flatpak (`~/.config/ctrl87-flasher/spectrum.json`).
+    #[must_use]
+    pub fn default_config_path() -> Option<PathBuf> {
+        // Inside Flatpak, XDG_CONFIG_HOME points to ~/.var/app/<id>/config while
+        // `--filesystem=xdg-config/ctrl87-flasher:create` exposes ~/.config/ctrl87-flasher.
+        if !Path::new("/.flatpak-info").exists()
+            && let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return Some(PathBuf::from(xdg).join("ctrl87-flasher").join("spectrum.json"));
+        }
+        std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join(".config").join("ctrl87-flasher").join("spectrum.json"))
+    }
+
+    /// Load theme selections from `path`, falling back to defaults if missing or unreadable.
+    #[must_use]
+    pub fn load(path: &Path) -> Self {
+        fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    /// Load theme selections from [`Self::default_config_path`].
+    #[must_use]
+    pub fn load_default() -> Self {
+        Self::default_config_path().map_or_else(Self::default, |p| Self::load(&p))
+    }
+
+    /// Save theme selections to `path`, creating parent directories as needed.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|source| Error::Io { context: format!("creating {}", parent.display()), source })?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(|e| Error::Asset(e.to_string()))?;
+        fs::write(path, json).map_err(|source| Error::Io { context: format!("writing {}", path.display()), source })
+    }
+
+    /// Save theme selections to [`Self::default_config_path`].
+    pub fn save_default(&self) -> Result<()> {
+        let path = Self::default_config_path()
+            .ok_or_else(|| Error::Asset("could not resolve config directory for spectrum.json".into()))?;
+        self.save(&path)
+    }
+
+    /// Active theme index (`0..themes.len()`) for `style`.
+    #[must_use]
+    pub fn theme_for(&self, style: SpectrumStyle) -> u8 {
+        let raw = match style {
+            SpectrumStyle::Vu => self.vu,
+            SpectrumStyle::Theme => 2,
+            SpectrumStyle::Synth | SpectrumStyle::Shades => 1,
+            SpectrumStyle::Mirror => self.mirror,
+            SpectrumStyle::Fire => self.fire,
+            SpectrumStyle::Scope => self.scope,
+            SpectrumStyle::Tunnel => self.tunnel,
+            SpectrumStyle::Rain => self.rain,
+            SpectrumStyle::Rooster => self.headbopper,
+        };
+        let max = style.themes().len().saturating_sub(1);
+        #[allow(clippy::cast_possible_truncation)]
+        raw.min(max as u8)
+    }
+
+    /// Update the active theme index for `style`.
+    pub fn set_theme(&mut self, style: SpectrumStyle, theme: u8) {
+        let max = style.themes().len().saturating_sub(1);
+        #[allow(clippy::cast_possible_truncation)]
+        let clamped = theme.min(max as u8);
+        match style {
+            SpectrumStyle::Vu | SpectrumStyle::Theme | SpectrumStyle::Synth => self.vu = clamped,
+            SpectrumStyle::Mirror => self.mirror = clamped,
+            SpectrumStyle::Fire => self.fire = clamped,
+            SpectrumStyle::Scope => self.scope = clamped,
+            SpectrumStyle::Tunnel => self.tunnel = clamped,
+            SpectrumStyle::Rain => self.rain = clamped,
+            SpectrumStyle::Rooster | SpectrumStyle::Shades => self.headbopper = clamped,
+        }
     }
 }
 
@@ -123,6 +289,8 @@ pub enum SpectrumTransportMode {
 pub struct SpectrumConfig {
     /// Visual palette / animation style.
     pub style: SpectrumStyle,
+    /// Optional explicit colour theme index (`0..=15`); `None` loads and hot-reloads from `spectrum.json`.
+    pub theme: Option<u8>,
     /// Target LED surface (`Screen`, `Keys`, or `Both`).
     pub target: SpectrumTarget,
     /// Transport selection mode.
@@ -141,6 +309,7 @@ impl Default for SpectrumConfig {
     fn default() -> Self {
         Self {
             style: SpectrumStyle::Vu,
+            theme: None,
             target: SpectrumTarget::Both,
             transport: SpectrumTransportMode::Auto,
             fps: 30,
@@ -151,11 +320,18 @@ impl Default for SpectrumConfig {
     }
 }
 
-/// Format a USB CDC-ACM `display spec` command line for 16 bar levels (`0..=96`), target flags, and telemetry.
+/// Pack target bits (`0..=3`) and colour theme nibble (`4..=7`) into the wire `flags` byte.
+#[must_use]
+pub const fn encode_flags(target: SpectrumTarget, theme: u8) -> u8 {
+    ((theme & 0x0F) << 4) | target.flags()
+}
+
+/// Format a USB CDC-ACM `display spec` command line for 16 bar levels (`0..=96`), target/theme flags, and telemetry.
 #[must_use]
 pub fn format_usb_command(
     style: SpectrumStyle,
     target: SpectrumTarget,
+    theme: u8,
     bars: &[u8; BANDS],
     meta: SpectrumMeta,
 ) -> String {
@@ -167,7 +343,7 @@ pub fn format_usb_command(
         let _ = write!(cmd, "{:02x}", b.min(MAX_LEVEL));
     }
     let m = meta.to_bytes();
-    let _ = write!(cmd, " {:x} {:02x}{:02x}{:02x}{:02x}\r", target.flags(), m[0], m[1], m[2], m[3]);
+    let _ = write!(cmd, " {:02x} {:02x}{:02x}{:02x}{:02x}\r", encode_flags(target, theme), m[0], m[1], m[2], m[3]);
     cmd
 }
 
@@ -176,6 +352,7 @@ pub fn format_usb_command(
 pub fn encode_wireless_report(
     style: SpectrumStyle,
     target: SpectrumTarget,
+    theme: u8,
     bars: &[u8; BANDS],
     meta: SpectrumMeta,
     clear: bool,
@@ -184,7 +361,7 @@ pub fn encode_wireless_report(
     pkt[1] = RF_VENDOR_MAGIC;
     pkt[2] = RF_CMD_SPECTRUM;
     pkt[3] = style.id();
-    pkt[4] = if clear { 0x01 } else { target.flags() };
+    pkt[4] = if clear { 0x01 } else { encode_flags(target, theme) };
     if !clear {
         for (dst, &src) in pkt[5..21].iter_mut().zip(bars.iter()) {
             *dst = src.min(MAX_LEVEL);
@@ -329,17 +506,18 @@ impl SpectrumLink {
         &mut self,
         style: SpectrumStyle,
         target: SpectrumTarget,
+        theme: u8,
         bars: &[u8; BANDS],
         meta: SpectrumMeta,
     ) -> Result<()> {
         match self {
             Self::Usb(port) => {
                 let _ = port.clear(serialport::ClearBuffer::Input);
-                let cmd = format_usb_command(style, target, bars, meta);
+                let cmd = format_usb_command(style, target, theme, bars, meta);
                 port.write_all(cmd.as_bytes()).map_err(|e| Error::Usb(format!("writing spectrum over USB: {e}")))
             }
             Self::Wireless(dongle) => {
-                let report = encode_wireless_report(style, target, bars, meta, false);
+                let report = encode_wireless_report(style, target, theme, bars, meta, false);
                 dongle.write_raw(&report)
             }
         }
@@ -355,6 +533,7 @@ impl SpectrumLink {
                 let report = encode_wireless_report(
                     SpectrumStyle::Vu,
                     SpectrumTarget::Both,
+                    0,
                     &[0; BANDS],
                     SpectrumMeta::default(),
                     true,
@@ -454,6 +633,14 @@ pub fn run_spectrum(cfg: &SpectrumConfig, cancel: &CancelToken) -> Result<()> {
     let mut link: Option<SpectrumLink> = SpectrumLink::connect(cfg.transport).ok();
     let mut last_attempt = Instant::now();
 
+    let theme_path = SpectrumThemeConfig::default_config_path();
+    let mut last_theme_check = Instant::now();
+    let mut last_theme_mtime: Option<SystemTime> =
+        theme_path.as_deref().and_then(|p| fs::metadata(p).ok()?.modified().ok());
+    let mut active_theme = cfg
+        .theme
+        .unwrap_or_else(|| theme_path.as_deref().map_or(0, |p| SpectrumThemeConfig::load(p).theme_for(cfg.style)));
+
     let floor_db = cfg.floor_db;
     let span_db = (-floor_db).max(12.0);
 
@@ -510,11 +697,11 @@ pub fn run_spectrum(cfg: &SpectrumConfig, cancel: &CancelToken) -> Result<()> {
         let bass_f = avg_range(0, 4);
         let mid_f = avg_range(4, 10);
         let high_f = avg_range(10, 16);
-        bass_ema = bass_ema * 0.88 + bass_f * 0.12;
-        if bass_f > (bass_ema * 1.25 + 0.08) {
+        bass_ema = bass_ema * 0.92 + bass_f * 0.08;
+        if bass_f > (bass_ema * 1.15 + 0.05) {
             beat_pulse = 1.0;
         } else {
-            beat_pulse *= 0.80;
+            beat_pulse *= 0.82;
         }
         let meta = SpectrumMeta {
             bass: (bass_f * 255.0).round() as u8,
@@ -550,9 +737,23 @@ pub fn run_spectrum(cfg: &SpectrumConfig, cancel: &CancelToken) -> Result<()> {
             link = SpectrumLink::connect(cfg.transport).ok();
         }
 
+        if cfg.theme.is_none()
+            && last_theme_check.elapsed() >= Duration::from_secs(1)
+            && let Some(path) = theme_path.as_deref()
+        {
+            last_theme_check = Instant::now();
+            let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+            if mtime != last_theme_mtime {
+                last_theme_mtime = mtime;
+                active_theme = SpectrumThemeConfig::load(path).theme_for(cfg.style);
+            }
+        }
+
         if let Some(conn) = link.as_mut() {
             // Yield cleanly whenever ctrl87-flasher or another CLI command holds ConsoleLock.
-            if let Some(Err(_)) = yield_lock.with_shared(|| conn.send_frame(cfg.style, cfg.target, &payload, meta)) {
+            if let Some(Err(_)) =
+                yield_lock.with_shared(|| conn.send_frame(cfg.style, cfg.target, active_theme, &payload, meta))
+            {
                 link = None;
                 last_attempt = Instant::now();
             }
@@ -609,19 +810,35 @@ mod tests {
         bars[15] = 48;
         let meta = SpectrumMeta { bass: 0xAA, mid: 0x55, high: 0x10, beat: 0xFF };
 
-        let usb = format_usb_command(SpectrumStyle::Rooster, SpectrumTarget::Both, &bars, meta);
+        let usb = format_usb_command(SpectrumStyle::Rooster, SpectrumTarget::Both, 1, &bars, meta);
         assert!(usb.starts_with("display spec 8 60"));
-        assert!(usb.ends_with("30 6 aa5510ff\r"));
+        assert!(usb.ends_with("30 16 aa5510ff\r"));
 
-        let rf = encode_wireless_report(SpectrumStyle::Theme, SpectrumTarget::Keys, &bars, meta, false);
-        assert_eq!(&rf[0..5], &[0x00, 0xAA, 0xC1, 1, 0x04]);
+        let rf = encode_wireless_report(SpectrumStyle::Vu, SpectrumTarget::Keys, 2, &bars, meta, false);
+        assert_eq!(&rf[0..5], &[0x00, 0xAA, 0xC1, 0, 0x24]);
         assert_eq!(rf[5], MAX_LEVEL);
         assert_eq!(rf[20], 48);
         assert_eq!(&rf[21..25], &[0xAA, 0x55, 0x10, 0xFF]);
 
-        let rf_clear = encode_wireless_report(SpectrumStyle::Vu, SpectrumTarget::Both, &bars, meta, true);
+        let rf_clear = encode_wireless_report(SpectrumStyle::Vu, SpectrumTarget::Both, 3, &bars, meta, true);
         assert_eq!(&rf_clear[0..5], &[0x00, 0xAA, 0xC1, 0, 1]);
         assert!(rf_clear[5..25].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn theme_config_clamps_and_roundtrips() {
+        let mut cfg = SpectrumThemeConfig::default();
+        cfg.set_theme(SpectrumStyle::Vu, 2);
+        cfg.set_theme(SpectrumStyle::Rooster, 99);
+        assert_eq!(cfg.theme_for(SpectrumStyle::Vu), 2);
+        assert_eq!(cfg.theme_for(SpectrumStyle::Rooster), 1);
+
+        let dir = std::env::temp_dir().join(format!("ctrl87-spec-test-{}", std::process::id()));
+        let path = dir.join("spectrum.json");
+        cfg.save(&path).expect("save spectrum.json");
+        let loaded = SpectrumThemeConfig::load(&path);
+        assert_eq!(loaded, cfg);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

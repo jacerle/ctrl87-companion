@@ -993,6 +993,23 @@ impl ConfigView {
                 return;
             }
             let target = combo_to_wireless_output(combo.selected());
+            let disabled_reason = match &*this.state.borrow() {
+                ConfigViewState::Ready { config, .. } => match target {
+                    ctrl87_core::config::WirelessOutput::Radio24G if !config.features.radio => {
+                        Some("2.4 GHz radio is disabled in this firmware build")
+                    }
+                    ctrl87_core::config::WirelessOutput::Ble(_) if !config.features.ble => {
+                        Some("Bluetooth LE is disabled in this firmware build")
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(reason) = disabled_reason {
+                this.sync_ui();
+                (this.on_toast)(reason);
+                return;
+            }
             let same = matches!(
                 &*this.state.borrow(),
                 ConfigViewState::Ready { config: KeyboardConfig { wireless: Some(wl), .. }, .. } if wl.output == target
@@ -1696,14 +1713,14 @@ impl ConfigView {
         self.battery_icon.set_icon_name(Some(controls.battery.icon_name));
         self.battery_row.set_title(&glib::markup_escape_text(&controls.battery.title));
         self.battery_row.set_subtitle(&glib::markup_escape_text(&controls.battery.subtitle));
-        self.battery_refresh_btn.set_sensitive(controls.wireless_pairing_sensitive);
+        self.battery_refresh_btn.set_sensitive(controls.battery_refresh_sensitive);
         self.wireless_output_combo.set_sensitive(controls.wireless_output_sensitive);
         if self.wireless_output_combo.selected() != controls.wireless_output_index {
             self.wireless_output_combo.set_selected(controls.wireless_output_index);
         }
-        self.pair_radio_btn.set_sensitive(controls.wireless_pairing_sensitive);
+        self.pair_radio_btn.set_sensitive(controls.wireless_radio_pairing_sensitive);
         for btn in &self.pair_bt_btns {
-            btn.set_sensitive(controls.wireless_pairing_sensitive);
+            btn.set_sensitive(controls.wireless_ble_pairing_sensitive);
         }
 
         // Display

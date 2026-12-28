@@ -64,4 +64,33 @@ class ConfigParserTest {
         val wireless = ConfigParser.resolveWirelessStatus(radio, ble)!!
         assertEquals(WirelessOutput.Ble(2), wireless.activeOutput)
     }
+
+    @Test
+    fun parsesFirmwareInfoWithDiagAndFeatures() {
+        val modern = "info\r\n" +
+            "1.2.0; stack 15980/24576 free\r\n" +
+            "diag: crash,logs\r\n" +
+            "feat: radio,display,backlight\r\n" +
+            "usb: Configured\r\n" +
+            "output: USB; radio: off\r\n"
+        val info = ConfigParser.parseFirmwareInfo(modern)!!
+        assertEquals("1.2.0", info.version)
+        assertEquals(setOf("crash", "logs"), info.diag)
+        assertEquals(
+            FirmwareFeatures(ble = false, radio = true, display = true, backlight = true, spectrum = false),
+            info.features,
+        )
+
+        val noneInfo = ConfigParser.parseFirmwareInfo(
+            "1.2.0; stack 16000/24576 free\r\ndiag: none\r\nfeat: none\r\nusb: Configured\r\n",
+        )!!
+        assertEquals(emptySet<String>(), noneInfo.diag)
+        assertEquals(
+            FirmwareFeatures(ble = false, radio = false, display = false, backlight = false, spectrum = false),
+            noneInfo.features,
+        )
+
+        val legacy = ConfigParser.parseFirmwareInfo("1.1.0; stack 16000/24576 free\r\nusb: Configured\r\n")!!
+        assertNull(legacy.features)
+    }
 }

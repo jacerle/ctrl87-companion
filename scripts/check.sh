@@ -5,6 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 REPO_ROOT="${SCRIPT_DIR}/.."
 
+bash -n "${SCRIPT_DIR}/cargo.sh" "${SCRIPT_DIR}/screenshot.sh"
+
 if grep -Eq '^[[:space:]]*(use|extern crate)[[:space:]]+(gtk4|libadwaita|adw)\b' "${REPO_ROOT}/crates/ctrl87-gtk/src/logic.rs"; then
     echo "error: crates/ctrl87-gtk/src/logic.rs must stay headless (no gtk4/libadwaita imports)" >&2
     exit 1
@@ -15,7 +17,7 @@ RUSTFLAGS="-D warnings" "${SCRIPT_DIR}/cargo.sh" clippy --locked --workspace --a
 "${SCRIPT_DIR}/cargo.sh" test --locked --workspace
 
 if command -v appstreamcli >/dev/null 2>&1; then
-    appstreamcli validate --no-net "${REPO_ROOT}/crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Flasher.metainfo.xml"
+    appstreamcli validate --no-net "${REPO_ROOT}/crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Companion.metainfo.xml"
 fi
 
 # Validate GNOME Shell Quick Settings extension artifacts (if present).
@@ -76,6 +78,16 @@ actual_cli = [cli for _, cli in kt_entries]
 if actual_cli != expected_cli:
     sys.exit(f"Android SpectrumStyle cliId mismatch: rust={expected_cli}, android={actual_cli}")
 
+rust_cfg = (root / "crates/ctrl87-core/src/config.rs").read_text()
+kt_cfg = (root / "android/app/src/main/java/io/github/jacerle/ctrl87/protocol/ConfigParser.kt").read_text()
+m_rust = re.search(r'strip_prefix\("feat:"\)(.*?)features = Some\(f\);', rust_cfg, re.S)
+m_kt = re.search(r'startsWith\("feat:"(.*?)features = FirmwareFeatures\((.*?)\)', kt_cfg, re.S)
+assert m_rust and m_kt, "feat: parser block not found in config.rs or ConfigParser.kt"
+rust_feats = sorted(set(re.findall(r'"([a-z]+)"\s*=>\s*f\.\w+\s*=\s*true', m_rust.group(1))))
+kt_feats = sorted(set(re.findall(r'\w+\s*=\s*"([a-z]+)"\s+in\s+tokens', m_kt.group(2))))
+if not rust_feats or rust_feats != kt_feats:
+    sys.exit(f"FirmwareFeatures feat: mismatch: rust={rust_feats}, android={kt_feats}")
+
 ns = "{http://schemas.android.com/apk/res/android}"
 manifest = ET.parse(root / "android/app/src/main/AndroidManifest.xml")
 main_act = next(
@@ -111,7 +123,7 @@ fi
 
 # Verify workspace version, top AppStream <release>, and top CHANGELOG.md heading stay in sync.
 _pkg_ver="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${REPO_ROOT}/Cargo.toml" | head -n1)"
-_meta_ver="$(sed -n 's/.*<release version="\([^"]*\)".*/\1/p' "${REPO_ROOT}/crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Flasher.metainfo.xml" | head -n1)"
+_meta_ver="$(sed -n 's/.*<release version="\([^"]*\)".*/\1/p' "${REPO_ROOT}/crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Companion.metainfo.xml" | head -n1)"
 _log_ver="$(sed -n 's/^## \[v\([^]]*\)\].*/\1/p' "${REPO_ROOT}/CHANGELOG.md" | head -n1)"
 if [[ -z "${_pkg_ver}" || "${_pkg_ver}" != "${_meta_ver}" || "${_pkg_ver}" != "${_log_ver}" ]]; then
     echo "error: version mismatch: Cargo.toml=${_pkg_ver}, metainfo.xml=${_meta_ver}, CHANGELOG.md=${_log_ver}" >&2

@@ -192,15 +192,15 @@ impl Cache {
         Self { dir }
     }
 
-    /// The per-user data directory: `$XDG_DATA_HOME/ctrl87-flasher` (the app's own directory inside a flatpak),
-    /// `~/.local/share/ctrl87-flasher`, or `%LOCALAPPDATA%\ctrl87-flasher`.
+    /// The per-user data directory: `$XDG_DATA_HOME/ctrl87-companion` (the app's own directory inside a flatpak),
+    /// `~/.local/share/ctrl87-companion`, or `%LOCALAPPDATA%\ctrl87-companion`.
     #[must_use]
     pub fn default_location() -> Option<Self> {
         let env = |key| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
         let base = env("XDG_DATA_HOME")
             .or_else(|| env("HOME").map(|h| h.join(".local/share")))
             .or_else(|| env("LOCALAPPDATA"))?;
-        Some(Self::new(base.join("ctrl87-flasher")))
+        Some(Self::new(base.join("ctrl87-companion")))
     }
 
     fn path(&self) -> PathBuf {

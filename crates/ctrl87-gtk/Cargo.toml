@@ -1,6 +1,6 @@
 [package]
 name = "ctrl87-gtk"
-description = "GTK 4 / libadwaita frontend for Ctrl87 Flasher"
+description = "GTK 4 / libadwaita frontend for Ctrl87 Companion"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "ctrl87-flasher"
+name = "ctrl87-companion"
 path = "src/main.rs"
 
 [dependencies]

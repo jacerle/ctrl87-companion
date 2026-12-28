@@ -69,6 +69,7 @@ pub struct AssetManager {
     // Slot list widgets
     slot_list: gtk4::ListBox,
     empty_slots_label: gtk4::Label,
+    spectrum_group: adw::PreferencesGroup,
 
     // Detail sub-page widgets: live 16x12 preview
     preview_area: gtk4::DrawingArea,
@@ -441,7 +442,7 @@ impl AssetManager {
         let root = adw::NavigationView::new();
         root.add(&list_page);
 
-        let state_path = glib::user_config_dir().join("ctrl87-flasher").join("state.json");
+        let state_path = glib::user_config_dir().join("ctrl87-companion").join("state.json");
         let app_state = AppState::load(&state_path);
 
         let mgr = Rc::new(Self {
@@ -465,6 +466,7 @@ impl AssetManager {
             flash_bank_b_btn: flash_bank_b_btn.clone(),
             slot_list,
             empty_slots_label,
+            spectrum_group,
             preview_area,
             preview_caption,
             playback_group,
@@ -546,6 +548,18 @@ impl AssetManager {
             }
             Err(e) => (self.callbacks.show_error)(&e),
         }
+    }
+
+    /// Enables or greys out the Audio Visualizations group based on whether the connected firmware
+    /// has `feat-spectrum` compiled in.
+    pub fn set_spectrum_available(&self, available: bool) {
+        self.spectrum_group.set_sensitive(available);
+        self.spectrum_group.set_description(Some(if available {
+            "Choose the colour theme or character for each live audio spectrum visualizer. \
+             Changes apply live while streaming via the CLI or GNOME Quick Settings extension."
+        } else {
+            "Disabled in this firmware build (feat-spectrum is turned off)."
+        }));
     }
 
     /// Updates sensitivity of hardware-touching controls when the main window enters/leaves busy state.

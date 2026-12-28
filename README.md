@@ -1,4 +1,4 @@
-# Ctrl87 Flasher
+# Ctrl87 Companion
 
 Back up, extract assets from, and flash the Focus Lab CTRL87 keyboard running
 [Ctrl87](https://github.com/jacerle/Ctrl87) RMK firmware.
@@ -7,7 +7,7 @@ Back up, extract assets from, and flash the Focus Lab CTRL87 keyboard running
 |---|---|
 | `ctrl87-core` | All logic, no UI dependencies. Build your own frontend on it. |
 | `ctrl87-cli` | The `ctrl87` command-line tool. |
-| `ctrl87-gtk` | The `ctrl87-flasher` GTK 4 / libadwaita desktop app (`io.github.jacerle.Ctrl87Flasher`). |
+| `ctrl87-gtk` | The `ctrl87-companion` GTK 4 / libadwaita desktop app (`io.github.jacerle.Ctrl87Companion`). |
 
 A `.flatpak` bundle is built via `./flatpak/build-bundle.sh` and published on GitHub Releases.
 
@@ -38,10 +38,10 @@ downloads NationalChip's public flash tool `bootx` v1.13.9 and extracts it (pinn
 
 ## USB access on Linux
 
-Install [the udev rules](crates/ctrl87-core/udev/70-ctrl87-flasher.rules) once:
+Install [the udev rules](crates/ctrl87-core/udev/70-ctrl87-companion.rules) once:
 
 ```sh
-sudo cp crates/ctrl87-core/udev/70-ctrl87-flasher.rules /etc/udev/rules.d/
+sudo cp crates/ctrl87-core/udev/70-ctrl87-companion.rules /etc/udev/rules.d/
 sudo udevadm control --reload && sudo udevadm trigger
 ```
 
@@ -64,8 +64,8 @@ cargo test
 To build a single-file `.flatpak` bundle locally (requires `flatpak-builder`, `org.gnome.Sdk//51`, and `org.freedesktop.Sdk.Extension.rust-stable//26.08`):
 
 ```sh
-./flatpak/build-bundle.sh ctrl87-flasher.flatpak
-flatpak install --user ./ctrl87-flasher.flatpak
+./flatpak/build-bundle.sh ctrl87-companion.flatpak
+flatpak install --user ./ctrl87-companion.flatpak
 ```
 
 ## License

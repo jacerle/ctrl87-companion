@@ -54,7 +54,9 @@ fun SpectrumScreen(
     val conn by viewModel.connectionState.collectAsStateWithLifecycle()
     val bondedBle by viewModel.bondedBleDevices.collectAsStateWithLifecycle()
     val battery by viewModel.battery.collectAsStateWithLifecycle()
+    val features by viewModel.firmwareFeatures.collectAsStateWithLifecycle()
     val statusMsg by viewModel.statusMessage.collectAsStateWithLifecycle()
+    val spectrumAvailable = !conn.connected || (features.spectrum && (features.display || features.backlight))
 
     Column(
         modifier = modifier
@@ -156,6 +158,12 @@ fun SpectrumScreen(
                     runtimeState = viewModel.runtimeState,
                     styleLabel = settings.style.label,
                     audioSource = settings.audioSource,
+                    enabled = spectrumAvailable,
+                    disabledReason = if (!spectrumAvailable) {
+                        "Disabled in this firmware build (feat-spectrum is turned off)"
+                    } else {
+                        null
+                    },
                     onStart = { onStartSpectrum(settings.audioSource) },
                     onStop = onStopSpectrum,
                 )
@@ -165,6 +173,7 @@ fun SpectrumScreen(
                     selectedText = settings.audioSource.label,
                     options = AudioCaptureSource.entries.map { "${it.label} — ${it.description}" },
                     selectedIndex = AudioCaptureSource.entries.indexOf(settings.audioSource),
+                    enabled = spectrumAvailable,
                     onSelect = { idx ->
                         AudioCaptureSource.entries.getOrNull(idx)?.let { viewModel.setAudioSource(it) }
                     },
@@ -178,6 +187,7 @@ fun SpectrumScreen(
                     SpectrumStyle.entries.forEach { style ->
                         FilterChip(
                             selected = settings.style == style,
+                            enabled = spectrumAvailable,
                             onClick = { viewModel.setStyle(style) },
                             label = { Text(style.label) },
                         )
@@ -192,14 +202,21 @@ fun SpectrumScreen(
                     selectedText = themes.getOrElse(activeThemeIdx) { "Default" },
                     options = themes,
                     selectedIndex = activeThemeIdx,
+                    enabled = spectrumAvailable,
                     onSelect = { idx -> viewModel.setTheme(settings.style, idx) },
                 )
 
                 Text("Output Target", style = MaterialTheme.typography.labelLarge)
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                     SpectrumTarget.entries.forEachIndexed { idx, target ->
+                        val targetEnabled = spectrumAvailable && when (target) {
+                            SpectrumTarget.SCREEN -> !conn.connected || features.display
+                            SpectrumTarget.KEYS -> !conn.connected || features.backlight
+                            SpectrumTarget.BOTH -> !conn.connected || (features.display && features.backlight)
+                        }
                         SegmentedButton(
                             selected = settings.target == target,
+                            enabled = targetEnabled,
                             onClick = { viewModel.setTarget(target) },
                             shape = SegmentedButtonDefaults.itemShape(idx, SpectrumTarget.entries.size),
                         ) {
@@ -216,6 +233,7 @@ fun SpectrumScreen(
                     )
                     Slider(
                         value = settings.fps.toFloat(),
+                        enabled = spectrumAvailable,
                         onValueChange = { viewModel.setFps(it.roundToInt()) },
                         valueRange = 5f..50f,
                     )
@@ -228,6 +246,7 @@ fun SpectrumScreen(
                     )
                     Slider(
                         value = settings.gain,
+                        enabled = spectrumAvailable,
                         onValueChange = { viewModel.setGain(it) },
                         valueRange = 0.2f..3.0f,
                     )
@@ -236,29 +255,37 @@ fun SpectrumScreen(
         }
 
         // Quick Screen Sleep Presets (matches GNOME Quick Settings extension)
+        val idleOffAvailable = conn.connected && features.backlight
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text("Screen Sleep Shortcut", style = MaterialTheme.typography.titleMedium)
+                if (conn.connected && !features.backlight) {
+                    Text(
+                        text = "Disabled in this firmware build (feat-backlight is turned off)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedButton(
                         onClick = { viewModel.applyQuickScreenSleep(120) },
-                        enabled = conn.connected,
+                        enabled = idleOffAvailable,
                         modifier = Modifier.weight(1f),
                     ) { Text("2 min") }
                     OutlinedButton(
                         onClick = { viewModel.applyQuickScreenSleep(600) },
-                        enabled = conn.connected,
+                        enabled = idleOffAvailable,
                         modifier = Modifier.weight(1f),
                     ) { Text("10 min") }
                     OutlinedButton(
                         onClick = { viewModel.applyQuickScreenSleep(null) },
-                        enabled = conn.connected,
+                        enabled = idleOffAvailable,
                         modifier = Modifier.weight(1f),
                     ) { Text("Never") }
                 }
@@ -277,6 +304,8 @@ private fun LiveSpectrumPreviewSection(
     runtimeState: StateFlow<SpectrumRuntimeState>,
     styleLabel: String,
     audioSource: AudioCaptureSource,
+    enabled: Boolean,
+    disabledReason: String?,
     onStart: () -> Unit,
     onStop: () -> Unit,
 ) {
@@ -291,6 +320,7 @@ private fun LiveSpectrumPreviewSection(
             Text("Live Audio Spectrum", style = MaterialTheme.typography.titleMedium)
             Text(
                 text = when {
+                    disabledReason != null -> disabledReason
                     runtime.running && runtime.isSilent -> when (audioSource) {
                         AudioCaptureSource.OUTPUT_MIX -> "Streaming (silent — play audio, or switch to Playback Capture)"
                         AudioCaptureSource.MICROPHONE -> "Streaming (silent — listening via microphone)"
@@ -305,6 +335,7 @@ private fun LiveSpectrumPreviewSection(
         }
         Button(
             onClick = { if (runtime.running) onStop() else onStart() },
+            enabled = enabled || runtime.running,
             colors = if (runtime.running) {
                 ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
             } else {

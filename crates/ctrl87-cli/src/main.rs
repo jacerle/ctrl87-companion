@@ -218,7 +218,7 @@ enum Command {
         /// Visualizer style (`vu`, `mirror`, `fire`, `scope`, `tunnel`, `rain`, `headbopper`; legacy aliases `synth`, `theme`, `rooster`, `shades`).
         #[arg(long, value_enum, default_value_t = CliSpectrumStyle::Vu)]
         style: CliSpectrumStyle,
-        /// Override colour theme / character index (`0..=15`; omit to use and hot-reload the Flasher app's `spectrum.json`).
+        /// Override colour theme / character index (`0..=15`; omit to use and hot-reload the Companion app's `spectrum.json`).
         #[arg(long)]
         theme: Option<u8>,
         /// Target LED surface (`screen`, `keys`, or `both`).

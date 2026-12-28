@@ -1,4 +1,4 @@
-//! `ctrl87-flasher`: GTK 4 / libadwaita frontend for `ctrl87-core`.
+//! `ctrl87-companion`: GTK 4 / libadwaita frontend for `ctrl87-core`.
 
 mod assets_view;
 mod config_view;
@@ -18,7 +18,7 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 /// Application ID (matches the Flatpak manifest and desktop entry).
-pub const APP_ID: &str = "io.github.jacerle.Ctrl87Flasher";
+pub const APP_ID: &str = "io.github.jacerle.Ctrl87Companion";
 
 const APP_CSS: &str = "\
 label.diag-pill {

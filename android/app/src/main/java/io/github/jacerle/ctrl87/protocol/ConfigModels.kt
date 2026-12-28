@@ -68,9 +68,22 @@ sealed class WirelessOutput(val label: String) {
     data class Ble(val slot: Int) : WirelessOutput("BT$slot")
 }
 
+data class FirmwareFeatures(
+    val ble: Boolean = true,
+    val radio: Boolean = true,
+    val display: Boolean = true,
+    val backlight: Boolean = true,
+    val spectrum: Boolean = true,
+) {
+    companion object {
+        val ALL = FirmwareFeatures()
+    }
+}
+
 data class FirmwareInfo(
     val version: String,
-    val features: List<String> = emptyList(),
+    val diag: Set<String> = emptySet(),
+    val features: FirmwareFeatures? = null,
 )
 
 data class DisplayConfig(
@@ -147,6 +160,7 @@ data class KeymapStatus(
 /** Complete live configuration snapshot read from the keyboard over console. */
 data class KeyboardConfig(
     val firmware: FirmwareInfo? = null,
+    val features: FirmwareFeatures = FirmwareFeatures.ALL,
     val display: DisplayConfig? = null,
     val logo: LogoConfig? = null,
     val backlight: BacklightConfig? = null,

@@ -1,5 +1,5 @@
-# Ctrl87 Flasher: USB access for the logged-in desktop user (uaccess), without sudo.
-# Install to /etc/udev/rules.d/70-ctrl87-flasher.rules, then: udevadm control --reload && udevadm trigger
+# Ctrl87 Companion: USB access for the logged-in desktop user (uaccess), without sudo.
+# Install to /etc/udev/rules.d/70-ctrl87-companion.rules, then: udevadm control --reload && udevadm trigger
 
 # The CTRL87's ROM loader ("X-Loader", NationalChip boot-ROM VID 0xA700): backup and flashing.
 SUBSYSTEM=="usb", ATTRS{idVendor}=="a700", ATTRS{idProduct}=="0002", TAG+="uaccess"

@@ -90,7 +90,7 @@ impl SpectrumStyle {
         }
     }
 
-    /// Display name shown in the Flasher app and GNOME Quick Settings.
+    /// Display name shown in the Companion app and GNOME Quick Settings.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -107,7 +107,7 @@ impl SpectrumStyle {
         }
     }
 
-    /// Short description shown in the Flasher app Assets section.
+    /// Short description shown in the Companion app Assets section.
     #[must_use]
     pub const fn description(self) -> &'static str {
         match self {
@@ -136,7 +136,7 @@ impl SpectrumStyle {
     }
 }
 
-/// Persisted per-visualization colour theme selections shared between `ctrl87-flasher` and `ctrl87 spectrum`.
+/// Persisted per-visualization colour theme selections shared between `ctrl87-companion` and `ctrl87 spectrum`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpectrumThemeConfig {
@@ -150,21 +150,21 @@ pub struct SpectrumThemeConfig {
 }
 
 impl SpectrumThemeConfig {
-    /// Default config file path shared between host CLI and Flatpak (`~/.config/ctrl87-flasher/spectrum.json`).
+    /// Default config file path shared between host CLI and Flatpak (`~/.config/ctrl87-companion/spectrum.json`).
     #[must_use]
     pub fn default_config_path() -> Option<PathBuf> {
         // Inside Flatpak, XDG_CONFIG_HOME points to ~/.var/app/<id>/config while
-        // `--filesystem=xdg-config/ctrl87-flasher:create` exposes ~/.config/ctrl87-flasher.
+        // `--filesystem=xdg-config/ctrl87-companion:create` exposes ~/.config/ctrl87-companion.
         if !Path::new("/.flatpak-info").exists()
             && let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
             && !xdg.is_empty()
         {
-            return Some(PathBuf::from(xdg).join("ctrl87-flasher").join("spectrum.json"));
+            return Some(PathBuf::from(xdg).join("ctrl87-companion").join("spectrum.json"));
         }
         std::env::var("HOME")
             .ok()
             .filter(|h| !h.is_empty())
-            .map(|h| PathBuf::from(h).join(".config").join("ctrl87-flasher").join("spectrum.json"))
+            .map(|h| PathBuf::from(h).join(".config").join("ctrl87-companion").join("spectrum.json"))
     }
 
     /// Load theme selections from `path`, falling back to defaults if missing or unreadable.
@@ -750,7 +750,7 @@ pub fn run_spectrum(cfg: &SpectrumConfig, cancel: &CancelToken) -> Result<()> {
         }
 
         if let Some(conn) = link.as_mut() {
-            // Yield cleanly whenever ctrl87-flasher or another CLI command holds ConsoleLock.
+            // Yield cleanly whenever ctrl87-companion or another CLI command holds ConsoleLock.
             if let Some(Err(_)) =
                 yield_lock.with_shared(|| conn.send_frame(cfg.style, cfg.target, active_theme, &payload, meta))
             {

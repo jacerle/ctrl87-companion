@@ -7,6 +7,7 @@ import io.github.jacerle.ctrl87.Ctrl87Application
 import io.github.jacerle.ctrl87.data.AudioCaptureSource
 import io.github.jacerle.ctrl87.data.SpectrumSettings
 import io.github.jacerle.ctrl87.protocol.BatteryStatus
+import io.github.jacerle.ctrl87.protocol.FirmwareFeatures
 import io.github.jacerle.ctrl87.protocol.SpectrumStyle
 import io.github.jacerle.ctrl87.protocol.SpectrumTarget
 import io.github.jacerle.ctrl87.service.SpectrumForegroundService
@@ -38,6 +39,9 @@ class SpectrumViewModel(application: Application) : AndroidViewModel(application
     private val _battery = MutableStateFlow<BatteryStatus?>(null)
     val battery: StateFlow<BatteryStatus?> = _battery.asStateFlow()
 
+    private val _firmwareFeatures = MutableStateFlow(FirmwareFeatures.ALL)
+    val firmwareFeatures: StateFlow<FirmwareFeatures> = _firmwareFeatures.asStateFlow()
+
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
@@ -54,6 +58,8 @@ class SpectrumViewModel(application: Application) : AndroidViewModel(application
             val s = settings.value
             val res = app.transportManager.connect(s.transportPreference, s.selectedBleAddress)
             res.onSuccess {
+                _firmwareFeatures.value = app.keyboardClient.readFirmwareInfo().getOrNull()?.features
+                    ?: FirmwareFeatures.ALL
                 _battery.value = app.keyboardClient.readBattery().getOrNull()
             }.onFailure { err ->
                 _statusMessage.value = err.message
@@ -64,6 +70,7 @@ class SpectrumViewModel(application: Application) : AndroidViewModel(application
     fun disconnect() {
         app.transportManager.disconnect()
         _battery.value = null
+        _firmwareFeatures.value = FirmwareFeatures.ALL
     }
 
     fun setTransportPreference(pref: TransportPreference) {

@@ -6,6 +6,8 @@ import io.github.jacerle.ctrl87.protocol.ColorMode
 import io.github.jacerle.ctrl87.protocol.ConfigParser
 import io.github.jacerle.ctrl87.protocol.CrashLogStatus
 import io.github.jacerle.ctrl87.protocol.DisplayConfig
+import io.github.jacerle.ctrl87.protocol.FirmwareFeatures
+import io.github.jacerle.ctrl87.protocol.FirmwareInfo
 import io.github.jacerle.ctrl87.protocol.KeyboardConfig
 import io.github.jacerle.ctrl87.protocol.KeymapStatus
 import io.github.jacerle.ctrl87.protocol.LightingIdleConfig
@@ -20,28 +22,64 @@ import io.github.jacerle.ctrl87.protocol.WirelessStatus
 /** High-level typed configuration client built on top of [TransportManager]. */
 class KeyboardClient(private val transport: TransportManager) {
 
+    suspend fun readFirmwareInfo(): Result<FirmwareInfo> {
+        val text = transport.queryConsole("info\r", { s ->
+            ConfigParser.parseFirmwareInfo(s) != null && (s.contains("output:") || s.contains("aon:"))
+        }).getOrElse { return Result.failure(it) }
+        return ConfigParser.parseFirmwareInfo(text)?.let { Result.success(it) }
+            ?: Result.failure(ProtocolException("Unrecognized info response"))
+    }
+
     suspend fun readFullConfig(): Result<KeyboardConfig> {
-        val infoText = transport.queryConsole("info\r", { ConfigParser.parseFirmwareInfo(it) != null }).getOrNull()
-        val displayText = transport.queryConsole("display\r", { ConfigParser.parseDisplayConfig(it) != null }).getOrElse {
-            return Result.failure(it)
+        val infoText = transport.queryConsole("info\r", { s ->
+            ConfigParser.parseFirmwareInfo(s) != null && (s.contains("output:") || s.contains("aon:"))
+        }).getOrNull()
+        val firmware = infoText?.let(ConfigParser::parseFirmwareInfo)
+        val features = firmware?.features ?: FirmwareFeatures.ALL
+
+        val displayText = if (features.display) {
+            transport.queryConsole("display\r", { ConfigParser.parseDisplayConfig(it) != null || ConfigParser.isErrorOrUsageLine(it) }).getOrNull()
+        } else {
+            null
         }
-        val logoText = transport.queryConsole("logo\r", { ConfigParser.parseLogoConfig(it) != null }).getOrNull()
-        val blText = transport.queryConsole("backlight\r", { ConfigParser.parseBacklightConfig(it) != null }).getOrNull()
-        val idleText = transport.queryConsole("backlight idle\r", { ConfigParser.parseLightingIdle(it) != null }).getOrNull()
+        val logoText = if (features.backlight) {
+            transport.queryConsole("logo\r", { ConfigParser.parseLogoConfig(it) != null || ConfigParser.isErrorOrUsageLine(it) }).getOrNull()
+        } else {
+            null
+        }
+        val blText = if (features.backlight) {
+            transport.queryConsole("backlight\r", { ConfigParser.parseBacklightConfig(it) != null || ConfigParser.isErrorOrUsageLine(it) }).getOrNull()
+        } else {
+            null
+        }
+        val idleText = if (features.backlight) {
+            transport.queryConsole("backlight idle\r", { ConfigParser.parseLightingIdle(it) != null || ConfigParser.isErrorOrUsageLine(it) }).getOrNull()
+        } else {
+            null
+        }
         val deepText = transport.queryConsole("power deep\r", { ConfigParser.parsePowerDeepSleep(it).isSuccess }).getOrNull()
         val slowText = transport.queryConsole("power slow\r", { ConfigParser.parsePowerSlow(it) != null }).getOrNull()
         val batText = transport.queryConsole("battery\r", { ConfigParser.parseBattery(it) != null }).getOrNull()
-        val radioText = transport.queryConsole("radio\r", { ConfigParser.parseRadioStatus(it) != null }).getOrNull()
-        val bleText = transport.queryConsole("ble\r", { ConfigParser.parseBleStatus(it) != null }).getOrNull()
-        val crashText = transport.queryConsole("crash\r", { ConfigParser.parseCrashLog(it) != null }).getOrNull()
+        val radioText = transport.queryConsole("radio\r", { ConfigParser.parseRadioStatus(it) != null || it.contains("radio: disabled") }).getOrNull()
+        val bleText = if (features.ble) {
+            transport.queryConsole("ble\r", { ConfigParser.parseBleStatus(it) != null || it.contains("ble: disabled") }).getOrNull()
+        } else {
+            null
+        }
+        val crashText = if (firmware == null || "crash" in firmware.diag) {
+            transport.queryConsole("crash\r", { ConfigParser.parseCrashLog(it) != null }).getOrNull()
+        } else {
+            null
+        }
 
         val radio = radioText?.let(ConfigParser::parseRadioStatus)
         val ble = bleText?.let(ConfigParser::parseBleStatus)
 
         return Result.success(
             KeyboardConfig(
-                firmware = infoText?.let(ConfigParser::parseFirmwareInfo),
-                display = ConfigParser.parseDisplayConfig(displayText),
+                firmware = firmware,
+                features = features,
+                display = displayText?.let(ConfigParser::parseDisplayConfig),
                 logo = logoText?.let(ConfigParser::parseLogoConfig),
                 backlight = blText?.let(ConfigParser::parseBacklightConfig),
                 power = PowerConfig(

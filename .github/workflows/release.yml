@@ -29,7 +29,7 @@ jobs:
             echo "error: CHANGELOG.md is missing a '## [${TAG}]' section" >&2
             exit 1
           fi
-          if ! grep -q "version=\"${VER}\"" crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Flasher.metainfo.xml; then
+          if ! grep -q "version=\"${VER}\"" crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Companion.metainfo.xml; then
             echo "error: metainfo.xml is missing <release version=\"${VER}\" ... />" >&2
             exit 1
           fi
@@ -50,7 +50,7 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets
       - run: cargo test --locked --workspace
       - name: Validate AppStream metainfo
-        run: appstreamcli validate --no-net crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Flasher.metainfo.xml
+        run: appstreamcli validate --no-net crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Companion.metainfo.xml
 
   cli:
     runs-on: ubuntu-latest
@@ -69,7 +69,7 @@ jobs:
           PKG="ctrl87-${TAG}-x86_64-linux"
           mkdir -p "dist/${PKG}"
           cp target/release/ctrl87 "dist/${PKG}/"
-          cp crates/ctrl87-core/udev/70-ctrl87-flasher.rules "dist/${PKG}/"
+          cp crates/ctrl87-core/udev/70-ctrl87-companion.rules "dist/${PKG}/"
           cp LICENSE-APACHE LICENSE-MIT README.md "dist/${PKG}/"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
@@ -99,7 +99,7 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           mkdir -p dist
-          OUT="${PWD}/dist/ctrl87-flasher-${TAG}-x86_64.flatpak"
+          OUT="${PWD}/dist/ctrl87-companion-${TAG}-x86_64.flatpak"
           ./flatpak/build-bundle.sh "${OUT}"
           (cd dist && sha256sum "$(basename "${OUT}")" > "$(basename "${OUT}").sha256")
       - uses: actions/upload-artifact@v7

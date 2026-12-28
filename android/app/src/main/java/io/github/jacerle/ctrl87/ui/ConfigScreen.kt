@@ -138,6 +138,7 @@ fun ConfigScreen(
         }
 
         val cfg = state.config ?: return@Column
+        val feat = cfg.features
 
         // 1. Battery & Wireless
         Card(modifier = Modifier.fillMaxWidth()) {
@@ -158,8 +159,14 @@ fun ConfigScreen(
                 )
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     outputs.forEach { out ->
+                        val outEnabled = when (out) {
+                            WirelessOutput.Usb -> true
+                            WirelessOutput.Radio24G -> feat.radio
+                            is WirelessOutput.Ble -> feat.ble
+                        }
                         FilterChip(
                             selected = cfg.wireless?.activeOutput == out,
+                            enabled = outEnabled,
                             onClick = {
                                 if (conn.kind == TransportKind.BLE && out != cfg.wireless?.activeOutput) {
                                     pendingOutputSwitch = out
@@ -171,13 +178,28 @@ fun ConfigScreen(
                         )
                     }
                 }
+                if (!feat.radio || !feat.ble) {
+                    val disabled = buildList {
+                        if (!feat.radio) add("2.4 GHz radio")
+                        if (!feat.ble) add("Bluetooth LE")
+                    }.joinToString(" and ")
+                    Text(
+                        text = "Disabled in this firmware build: $disabled",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { viewModel.pairRadio() }) { Text("Pair 2.4 GHz") }
+                    OutlinedButton(
+                        onClick = { viewModel.pairRadio() },
+                        enabled = feat.radio,
+                    ) { Text("Pair 2.4 GHz") }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     (1..3).forEach { slot ->
                         OutlinedButton(
                             onClick = { viewModel.pairBle(slot) },
+                            enabled = feat.ble,
                             modifier = Modifier.weight(1f),
                         ) { Text("Re-pair BT$slot") }
                     }
@@ -186,7 +208,9 @@ fun ConfigScreen(
         }
 
         // 2. Display (16x12)
-        cfg.display?.let { disp ->
+        if (!feat.display) {
+            DisabledFeatureCard("Display (16×12)")
+        } else cfg.display?.let { disp ->
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Display (16×12)", style = MaterialTheme.typography.titleMedium)
@@ -228,7 +252,9 @@ fun ConfigScreen(
         }
 
         // 3. Esc Logo LEDs
-        cfg.logo?.let { logo ->
+        if (!feat.backlight) {
+            DisabledFeatureCard("Esc Logo LEDs")
+        } else cfg.logo?.let { logo ->
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Esc Logo LEDs", style = MaterialTheme.typography.titleMedium)
@@ -265,7 +291,9 @@ fun ConfigScreen(
         }
 
         // 4. Backlight
-        cfg.backlight?.let { bl ->
+        if (!feat.backlight) {
+            DisabledFeatureCard("Key Backlight")
+        } else cfg.backlight?.let { bl ->
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Key Backlight", style = MaterialTheme.typography.titleMedium)
@@ -299,7 +327,13 @@ fun ConfigScreen(
                         )
                     }
 
-                    pwr.idle?.let { idle ->
+                    if (!feat.backlight) {
+                        Text(
+                            text = "Lighting idle dim/off is disabled in this firmware build.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else pwr.idle?.let { idle ->
                         SwitchRow("Idle Dim", idle.dimSeconds != null) { enabled ->
                             viewModel.setIdleDim(if (enabled) 120 else null)
                         }
@@ -513,6 +547,24 @@ private fun ColorPickerSection(colorMode: ColorMode, onSelect: (ColorMode) -> Un
                         .clickable { onSelect(ColorMode.Fixed(preset.index)) },
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun DisabledFeatureCard(title: String) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
+            )
+            Text(
+                text = "Disabled in this firmware build",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+            )
         }
     }
 }

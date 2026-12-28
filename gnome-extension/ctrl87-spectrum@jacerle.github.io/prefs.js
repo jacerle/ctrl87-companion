@@ -25,7 +25,7 @@ export default class Ctrl87SpectrumPreferences extends ExtensionPreferences {
             title: 'Quick Settings Menu',
             description:
                 'Choose which visualizations appear in the Quick Settings dropdown. ' +
-                'Colour themes and characters can be customized in the CTRL87 Flasher app (Assets tab).',
+                'Colour themes and characters can be customized in the Ctrl87 Companion app (Assets tab).',
         });
 
         const rows = new Map();

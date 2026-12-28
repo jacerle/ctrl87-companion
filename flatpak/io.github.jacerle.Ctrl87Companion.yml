@@ -1,10 +1,10 @@
-id: io.github.jacerle.Ctrl87Flasher
+id: io.github.jacerle.Ctrl87Companion
 runtime: org.gnome.Platform
 runtime-version: '51'
 sdk: org.gnome.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
-command: ctrl87-flasher
+command: ctrl87-companion
 
 finish-args:
   - --share=ipc
@@ -14,16 +14,16 @@ finish-args:
   - --device=all
   - --filesystem=xdg-pictures:ro
   - --filesystem=xdg-data/backgrounds:ro
-  - --filesystem=xdg-config/ctrl87-flasher:create
+  - --filesystem=xdg-config/ctrl87-companion:create
   - --filesystem=xdg-run/ctrl87:create
 
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
   env:
-    CARGO_HOME: /run/build/ctrl87-flasher/.cargo
+    CARGO_HOME: /run/build/ctrl87-companion/.cargo
 
 modules:
-  - name: ctrl87-flasher
+  - name: ctrl87-companion
     buildsystem: simple
     build-commands:
       - |
@@ -35,12 +35,12 @@ modules:
         directory = "vendor"
         EOF
       - cargo build --release --offline --locked -p ctrl87-gtk -p ctrl87-cli
-      - install -Dm755 target/release/ctrl87-flasher /app/bin/ctrl87-flasher
+      - install -Dm755 target/release/ctrl87-companion /app/bin/ctrl87-companion
       - install -Dm755 target/release/ctrl87 /app/bin/ctrl87
-      - install -Dm644 crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Flasher.desktop /app/share/applications/io.github.jacerle.Ctrl87Flasher.desktop
-      - install -Dm644 crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Flasher.metainfo.xml /app/share/metainfo/io.github.jacerle.Ctrl87Flasher.metainfo.xml
-      - install -Dm644 crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Flasher.svg /app/share/icons/hicolor/scalable/apps/io.github.jacerle.Ctrl87Flasher.svg
-      - install -Dm644 crates/ctrl87-core/udev/70-ctrl87-flasher.rules /app/share/ctrl87-flasher/70-ctrl87-flasher.rules
+      - install -Dm644 crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Companion.desktop /app/share/applications/io.github.jacerle.Ctrl87Companion.desktop
+      - install -Dm644 crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Companion.metainfo.xml /app/share/metainfo/io.github.jacerle.Ctrl87Companion.metainfo.xml
+      - install -Dm644 crates/ctrl87-gtk/data/io.github.jacerle.Ctrl87Companion.svg /app/share/icons/hicolor/scalable/apps/io.github.jacerle.Ctrl87Companion.svg
+      - install -Dm644 crates/ctrl87-core/udev/70-ctrl87-companion.rules /app/share/ctrl87-companion/70-ctrl87-companion.rules
     sources:
       - type: dir
         path: ..

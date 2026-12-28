@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Ctrl87 Companion
+Comment=Configure, manage assets for, and flash the Focus Lab CTRL87 keyboard
+Exec=ctrl87-companion
+Icon=io.github.jacerle.Ctrl87Companion
+Terminal=false
+Type=Application
+Categories=Utility;HardwareSettings;
+Keywords=keyboard;firmware;flash;rmk;ctrl87;
+StartupNotify=true

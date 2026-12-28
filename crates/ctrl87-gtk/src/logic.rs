@@ -273,8 +273,12 @@ pub struct ConfigControlsState {
     pub wireless_output_sensitive: bool,
     /// Selected index for Active Output combo (`0..=4`).
     pub wireless_output_index: u32,
-    /// Whether wireless pairing buttons (2.4 GHz & BT1–3) are sensitive.
-    pub wireless_pairing_sensitive: bool,
+    /// Whether the Battery refresh button is sensitive.
+    pub battery_refresh_sensitive: bool,
+    /// Whether the 2.4 GHz pairing button is sensitive.
+    pub wireless_radio_pairing_sensitive: bool,
+    /// Whether the Bluetooth (BT1–BT3) pairing buttons are sensitive.
+    pub wireless_ble_pairing_sensitive: bool,
 
     // --- Display (Issue #2) ---
     /// Whether the Display On/Off switch is sensitive.
@@ -397,6 +401,8 @@ const DISPLAY_ON_SUBTITLE: &str = "Turn the 16 × 12 dot-matrix display on or of
 const LOGO_ON_SUBTITLE: &str = "Control the five LEDs beside the Esc key";
 const BACKLIGHT_ON_SUBTITLE: &str = "Turn per-key RGB backlighting on or off";
 const LIGHTING_DIM_SUBTITLE: &str = "Fade backlight and display after inactivity";
+/// Subtitle shown when a feature was compiled out of the running firmware build.
+pub const DISABLED_IN_BUILD_SUBTITLE: &str = "Disabled in this firmware build";
 
 /// Formats a `0..=10` perceptual brightness step for the slider readout label.
 #[must_use]
@@ -416,7 +422,9 @@ impl ConfigControlsState {
             battery: BatteryDisplay::from_status(None),
             wireless_output_sensitive: false,
             wireless_output_index: 0,
-            wireless_pairing_sensitive: false,
+            battery_refresh_sensitive: false,
+            wireless_radio_pairing_sensitive: false,
+            wireless_ble_pairing_sensitive: false,
             display_on_sensitive: false,
             display_on_active: false,
             display_on_subtitle: DISPLAY_ON_SUBTITLE,
@@ -478,46 +486,56 @@ impl ConfigControlsState {
                 let editable = !*applying && !global_busy;
 
                 // Battery & Wireless
+                let feat = config.features;
                 base.battery = BatteryDisplay::from_status(config.battery);
+                base.battery_refresh_sensitive = editable;
                 if let Some(wl) = config.wireless {
-                    base.wireless_output_sensitive = editable;
+                    base.wireless_output_sensitive = editable && (feat.radio || feat.ble);
                     base.wireless_output_index = wireless_output_to_combo(wl.output);
-                    base.wireless_pairing_sensitive = editable;
+                    base.wireless_radio_pairing_sensitive = editable && feat.radio;
+                    base.wireless_ble_pairing_sensitive = editable && feat.ble;
                 }
 
                 // Display
-                if let Some(d) = config.display {
-                    base.display_on_sensitive = editable;
-                    base.display_on_active = d.on;
-                    base.display_details_sensitive = editable && d.on;
-                    base.display_slot = d.slot;
-                    base.display_slot_count = d.slot_count;
-                    base.display_level = d.level;
-                    base.display_speed_ui = firmware_speed_to_ui(d.speed);
-                    match d.colour {
-                        ZoneColour::Rainbow => {
-                            base.display_rainbow_active = true;
-                            base.display_colour_sensitive = false;
+                if feat.display {
+                    if let Some(d) = config.display {
+                        base.display_on_sensitive = editable;
+                        base.display_on_active = d.on;
+                        base.display_details_sensitive = editable && d.on;
+                        base.display_slot = d.slot;
+                        base.display_slot_count = d.slot_count;
+                        base.display_level = d.level;
+                        base.display_speed_ui = firmware_speed_to_ui(d.speed);
+                        match d.colour {
+                            ZoneColour::Rainbow => {
+                                base.display_rainbow_active = true;
+                                base.display_colour_sensitive = false;
+                            }
+                            ZoneColour::Fixed(idx) => {
+                                base.display_rainbow_active = false;
+                                base.display_colour_sensitive = editable && d.on;
+                                base.display_colour_index = u32::from(idx.min(7));
+                            }
                         }
-                        ZoneColour::Fixed(idx) => {
-                            base.display_rainbow_active = false;
-                            base.display_colour_sensitive = editable && d.on;
-                            base.display_colour_index = u32::from(idx.min(7));
-                        }
+                    } else {
+                        base.display_on_subtitle = UNSUPPORTED_FIRMWARE_SUBTITLE;
                     }
+                    base.display_labels_sensitive = editable && config.display_key_labels.is_some();
+                    base.display_labels_active = config.display_key_labels.unwrap_or(false);
+                    base.display_labels_subtitle = if config.display_key_labels.is_some() {
+                        DISPLAY_LABELS_SUBTITLE
+                    } else {
+                        UNSUPPORTED_FIRMWARE_SUBTITLE
+                    };
                 } else {
-                    base.display_on_subtitle = UNSUPPORTED_FIRMWARE_SUBTITLE;
+                    base.display_on_subtitle = DISABLED_IN_BUILD_SUBTITLE;
+                    base.display_labels_subtitle = DISABLED_IN_BUILD_SUBTITLE;
                 }
-                base.display_labels_sensitive = editable && config.display_key_labels.is_some();
-                base.display_labels_active = config.display_key_labels.unwrap_or(false);
-                base.display_labels_subtitle = if config.display_key_labels.is_some() {
-                    DISPLAY_LABELS_SUBTITLE
-                } else {
-                    UNSUPPORTED_FIRMWARE_SUBTITLE
-                };
 
                 // Esc Logo LEDs
-                if let Some(l) = config.logo {
+                if !feat.backlight {
+                    base.logo_on_subtitle = DISABLED_IN_BUILD_SUBTITLE;
+                } else if let Some(l) = config.logo {
                     base.logo_on_sensitive = editable;
                     base.logo_on_active = l.on;
                     base.logo_mode_sensitive = editable && l.on;
@@ -543,7 +561,9 @@ impl ConfigControlsState {
                 }
 
                 // Key Backlight
-                if let Some(bl) = config.backlight {
+                if !feat.backlight {
+                    base.backlight_on_subtitle = DISABLED_IN_BUILD_SUBTITLE;
+                } else if let Some(bl) = config.backlight {
                     base.backlight_on_sensitive = editable;
                     base.backlight_on_active = bl.on;
                     base.backlight_level_sensitive = editable && bl.on;
@@ -553,7 +573,7 @@ impl ConfigControlsState {
                 }
 
                 // Per-Key Backlight editor
-                base.per_key_sensitive = editable;
+                base.per_key_sensitive = editable && feat.backlight;
 
                 // Power & Sleep
                 let deep_sleep_active = matches!(config.deep_sleep, Some(DeepSleep::AfterSeconds(_)));
@@ -567,7 +587,9 @@ impl ConfigControlsState {
                     _ => clamped_deep,
                 };
 
-                if let Some(idle) = config.lighting_idle {
+                if !feat.backlight {
+                    base.lighting_dim_subtitle = DISABLED_IN_BUILD_SUBTITLE;
+                } else if let Some(idle) = config.lighting_idle {
                     base.lighting_idle_sensitive = editable;
                     let dim_on = idle.dim_after_secs > 0;
                     let off_on = idle.off_after_secs > 0;
@@ -1955,6 +1977,7 @@ mod tests {
             stack_free: Some(15980),
             stack_total: Some(24576),
             diag: Some(ctrl87_core::config::DiagFeatures { crash: true, logs: true, console: false }),
+            features: Some(ctrl87_core::config::FirmwareFeatures::ALL),
             usb_state: Some("Configured".into()),
             output: Some("USB".into()),
             radio_summary: Some("off".into()),

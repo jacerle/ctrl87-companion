@@ -42,16 +42,44 @@ object ConfigParser {
 
     fun parseFirmwareInfo(text: String): FirmwareInfo? {
         val lines = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
-        val versionLine = lines.firstOrNull {
-            it.startsWith("ctrl87", ignoreCase = true) || it.startsWith("version:", ignoreCase = true)
-        } ?: return null
-        val features = lines.firstOrNull { it.startsWith("features:", ignoreCase = true) }
-            ?.substringAfter(":")
-            ?.split(',', ' ')
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
-            .orEmpty()
-        return FirmwareInfo(version = versionLine, features = features)
+        var version: String? = null
+        var diag: Set<String> = emptySet()
+        var features: FirmwareFeatures? = null
+        for (line in lines) {
+            if (version == null) {
+                when {
+                    line.contains("; stack ") -> version = line.substringBefore("; stack ").trim()
+                    line.contains("; sysclk") -> version = line.substringBefore("; sysclk").trim()
+                    line.startsWith("ctrl87", ignoreCase = true) || line.startsWith("version:", ignoreCase = true) -> {
+                        version = line
+                    }
+                }
+            }
+            when {
+                line.startsWith("diag:", ignoreCase = true) -> {
+                    val tokens = line.substringAfter(":")
+                        .split(',')
+                        .map { it.trim().lowercase() }
+                        .filter { it.isNotEmpty() && it != "none" }
+                    diag = tokens.toSet()
+                }
+                line.startsWith("feat:", ignoreCase = true) -> {
+                    val tokens = line.substringAfter(":")
+                        .split(',')
+                        .map { it.trim().lowercase() }
+                        .filter { it.isNotEmpty() }
+                        .toSet()
+                    features = FirmwareFeatures(
+                        ble = "ble" in tokens,
+                        radio = "radio" in tokens,
+                        display = "display" in tokens,
+                        backlight = "backlight" in tokens,
+                        spectrum = "spectrum" in tokens,
+                    )
+                }
+            }
+        }
+        return version?.let { FirmwareInfo(version = it, diag = diag, features = features) }
     }
 
     fun parseDisplayConfig(text: String): DisplayConfig? {

@@ -120,7 +120,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title("Ctrl87 Flasher")
+        .title("Ctrl87 Companion")
         .default_width(880)
         .default_height(700)
         .build();
@@ -135,7 +135,7 @@ pub fn build(app: &adw::Application) -> adw::ApplicationWindow {
 
     let info_menu = gio::Menu::new();
     info_menu.append(Some("Firmware & Diagnostics…"), Some("win.firmware-info"));
-    info_menu.append(Some("About Ctrl87 Flasher"), Some("win.about"));
+    info_menu.append(Some("About Ctrl87 Companion"), Some("win.about"));
     let info_btn = gtk4::MenuButton::builder()
         .icon_name("help-about-symbolic")
         .tooltip_text("Information")
@@ -402,11 +402,11 @@ fn connect_signals(
     let st = Rc::clone(state);
     about_action.connect_activate(move |_, _| {
         let about = adw::AboutDialog::builder()
-            .application_name("Ctrl87 Flasher")
+            .application_name("Ctrl87 Companion")
             .application_icon(crate::APP_ID)
             .version(env!("CARGO_PKG_VERSION"))
-            .website("https://github.com/jacerle/ctrl87-flasher")
-            .comments("Back up, manage Asset Libraries for, and flash the Focus Lab CTRL87 keyboard.")
+            .website("https://github.com/jacerle/ctrl87-companion")
+            .comments("Configure, manage Asset Libraries for, and flash the Focus Lab CTRL87 keyboard.")
             .license_type(gtk4::License::MitX11)
             .build();
         about.present(Some(&st.window));
@@ -611,6 +611,10 @@ fn handle_event(state: &Rc<UiState>, ev: UiEvent) {
         UiEvent::ConfigLoaded(res) => {
             if let Err(Error::UsbPermission(_)) = &res {
                 state.show_usb_permission_banner();
+            }
+            if let Some(mgr) = state.asset_manager.borrow().as_ref() {
+                let spec_ok = res.as_ref().map_or(true, |cfg| cfg.features.spectrum);
+                mgr.set_spectrum_available(spec_ok);
             }
             state.config_view.on_config_loaded(res);
         }

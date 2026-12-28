@@ -16,7 +16,7 @@ use crate::{Error, Result};
 /// Default GitHub repository hosting Ctrl87 firmware releases.
 pub const DEFAULT_REPO: &str = "jacerle/Ctrl87";
 const DEFAULT_API_BASE: &str = "https://api.github.com";
-const USER_AGENT: &str = concat!("ctrl87-flasher/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("ctrl87-companion/", env!("CARGO_PKG_VERSION"));
 /// Maximum firmware download size (1 MiB — larger than any bank-A image).
 const IMAGE_DOWNLOAD_LIMIT: u64 = 1 << 20;
 /// Maximum checksum sidecar download size (64 KiB).
@@ -98,15 +98,15 @@ impl ReleaseCache {
         Self { dir }
     }
 
-    /// Default per-user cache directory (`$XDG_DATA_HOME/ctrl87-flasher/releases` or
-    /// `~/.local/share/ctrl87-flasher/releases`).
+    /// Default per-user cache directory (`$XDG_DATA_HOME/ctrl87-companion/releases` or
+    /// `~/.local/share/ctrl87-companion/releases`).
     #[must_use]
     pub fn default_location() -> Option<Self> {
         let env = |key| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
         let base = env("XDG_DATA_HOME")
             .or_else(|| env("HOME").map(|h| h.join(".local/share")))
             .or_else(|| env("LOCALAPPDATA"))?;
-        Some(Self::new(base.join("ctrl87-flasher").join("releases")))
+        Some(Self::new(base.join("ctrl87-companion").join("releases")))
     }
 
     fn path_for(&self, release: &Release) -> PathBuf {

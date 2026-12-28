@@ -39,14 +39,16 @@ fun SelectorField(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
     onOpen: (() -> Unit)? = null,
 ) {
     var open by remember { mutableStateOf(false) }
+    val alpha = if (enabled) 1f else 0.38f
 
     OutlinedCard(
         modifier = modifier
             .fillMaxWidth()
-            .clickable {
+            .clickable(enabled = enabled) {
                 onOpen?.invoke()
                 open = true
             },
@@ -62,17 +64,18 @@ fun SelectorField(
                 Text(
                     text = label,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha),
                 )
                 Text(
                     text = selectedText,
                     style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = alpha),
                 )
             }
             Icon(
                 imageVector = Icons.Filled.ArrowDropDown,
                 contentDescription = "Select $label",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha),
             )
         }
     }

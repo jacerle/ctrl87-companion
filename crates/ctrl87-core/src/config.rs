@@ -290,6 +290,33 @@ pub struct DiagFeatures {
     pub console: bool,
 }
 
+/// Compile-time user feature flags reported by `info` (`feat: ...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct FirmwareFeatures {
+    /// `feat-ble`: Bluetooth LE stack and BT1–BT3 profiles.
+    pub ble: bool,
+    /// `feat-radio`: 2.4 GHz SmartRF dongle link.
+    pub radio: bool,
+    /// `feat-display`: 16 × 12 dot-matrix display animations and `display` command.
+    pub display: bool,
+    /// `feat-backlight`: Key backlight effects, Esc logo LEDs, and per-key lighting.
+    pub backlight: bool,
+    /// `feat-spectrum`: Live audio spectrum visualizer on display & keys.
+    pub spectrum: bool,
+}
+
+impl FirmwareFeatures {
+    /// All user features enabled (assumed for older firmware without a `feat:` line).
+    pub const ALL: Self = Self { ble: true, radio: true, display: true, backlight: true, spectrum: true };
+}
+
+impl Default for FirmwareFeatures {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
 /// Firmware build and diagnostic summary reported by `info`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirmwareInfo {
@@ -301,6 +328,8 @@ pub struct FirmwareInfo {
     pub stack_total: Option<u32>,
     /// Compile-time `diag-*` features (`None` on older firmware without a `diag:` line).
     pub diag: Option<DiagFeatures>,
+    /// Compile-time `feat-*` user features (`None` on older firmware without a `feat:` line).
+    pub features: Option<FirmwareFeatures>,
     /// USB connection state reported by `usb: <state>`.
     pub usb_state: Option<String>,
     /// Active output reported by `output: <out>; radio: ...`.
@@ -405,6 +434,8 @@ pub struct BacklightConfig {
 /// Live configuration read from a connected Ctrl87 keyboard.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyboardConfig {
+    /// Compile-time user features reported by `info` (`FirmwareFeatures::ALL` on older firmware).
+    pub features: FirmwareFeatures,
     /// Whether pressed key labels are shown on the 16 × 12 dot-matrix display (`None` if not reported).
     pub display_key_labels: Option<bool>,
     /// Full 16 × 12 dot-matrix display settings (`None` on older firmware that only reports labels).
@@ -764,13 +795,14 @@ pub fn parse_ble_status(text: &str) -> Option<(BleLinkState, u8)> {
     None
 }
 
-/// Parses `info` output for firmware version, stack headroom, `diag:` features, USB state, and radio output.
+/// Parses `info` output for firmware version, stack headroom, `diag:`/`feat:` flags, USB state, and radio output.
 #[must_use]
 pub fn parse_firmware_info(text: &str) -> Option<FirmwareInfo> {
     let mut version = None;
     let mut stack_free = None;
     let mut stack_total = None;
     let mut diag = None;
+    let mut features = None;
     let mut usb_state = None;
     let mut output = None;
     let mut radio_summary = None;
@@ -801,6 +833,20 @@ pub fn parse_firmware_info(text: &str) -> Option<FirmwareInfo> {
                 }
             }
             diag = Some(f);
+        } else if let Some(rest) = trimmed.strip_prefix("feat:") {
+            let mut f =
+                FirmwareFeatures { ble: false, radio: false, display: false, backlight: false, spectrum: false };
+            for item in rest.split(',').map(str::trim) {
+                match item {
+                    "ble" => f.ble = true,
+                    "radio" => f.radio = true,
+                    "display" => f.display = true,
+                    "backlight" => f.backlight = true,
+                    "spectrum" => f.spectrum = true,
+                    _ => {}
+                }
+            }
+            features = Some(f);
         } else if let Some(rest) = trimmed.strip_prefix("usb:") {
             let s = rest.trim();
             if !s.is_empty() {
@@ -815,7 +861,7 @@ pub fn parse_firmware_info(text: &str) -> Option<FirmwareInfo> {
     }
 
     let version = version?;
-    Some(FirmwareInfo { version, stack_free, stack_total, diag, usb_state, output, radio_summary })
+    Some(FirmwareInfo { version, stack_free, stack_total, diag, features, usb_state, output, radio_summary })
 }
 
 /// Parses `crash` / `crash clear` output into [`CrashLogStatus`].
@@ -1011,22 +1057,55 @@ pub fn read_firmware_info() -> Result<FirmwareInfo> {
 pub fn read_config() -> Result<KeyboardConfig> {
     let mut port = device::open_console()?;
 
-    let display_text = device::console_query_text(
+    let info_text = device::console_query_text(
         &mut port,
-        "display\r",
-        |s| parse_display_labels(s).is_some() || is_error_or_usage_line(s),
+        "info\r",
+        |s| {
+            let has_ver = parse_firmware_info(s).is_some();
+            has_ver && (s.contains("output:") || s.contains("aon:"))
+        },
         false,
-    )?;
-    let display = parse_display_config(&display_text);
-    let display_key_labels = display.map(|d| d.key_labels).or_else(|| parse_display_labels(&display_text));
+    )
+    .ok();
+    let fw_info = info_text.as_deref().and_then(parse_firmware_info);
+    let features = fw_info.as_ref().and_then(|i| i.features).unwrap_or(FirmwareFeatures::ALL);
+    let diag_crash = fw_info.as_ref().and_then(|i| i.diag).is_none_or(|d| d.crash);
 
-    let logo_text = device::console_query_text(
-        &mut port,
-        "logo\r",
-        |s| parse_logo_config(s).is_some() || is_error_or_usage_line(s),
-        false,
-    )?;
-    let logo = parse_logo_config(&logo_text);
+    let (display, display_key_labels) = if features.display {
+        let display_text = device::console_query_text(
+            &mut port,
+            "display\r",
+            |s| parse_display_labels(s).is_some() || is_error_or_usage_line(s),
+            false,
+        )?;
+        let display = parse_display_config(&display_text);
+        let labels = display.map(|d| d.key_labels).or_else(|| parse_display_labels(&display_text));
+        (display, labels)
+    } else {
+        (None, None)
+    };
+
+    let (logo, backlight, lighting_idle) = if features.backlight {
+        let logo_text = device::console_query_text(
+            &mut port,
+            "logo\r",
+            |s| parse_logo_config(s).is_some() || is_error_or_usage_line(s),
+            false,
+        )?;
+        let logo = parse_logo_config(&logo_text);
+
+        let backlight_text = device::console_query_text(
+            &mut port,
+            "backlight\r",
+            |s| parse_lighting_idle(s).is_some() || is_error_or_usage_line(s),
+            false,
+        )?;
+        let backlight = parse_backlight_config(&backlight_text);
+        let lighting_idle = parse_lighting_idle(&backlight_text);
+        (logo, backlight, lighting_idle)
+    } else {
+        (None, None, None)
+    };
 
     let power_text = device::console_query_text(
         &mut port,
@@ -1036,15 +1115,6 @@ pub fn read_config() -> Result<KeyboardConfig> {
     )?;
     let deep_sleep = parse_power_deep_sleep(&power_text);
     let slow_sleep = parse_power_slow(&power_text);
-
-    let backlight_text = device::console_query_text(
-        &mut port,
-        "backlight\r",
-        |s| parse_lighting_idle(s).is_some() || is_error_or_usage_line(s),
-        false,
-    )?;
-    let backlight = parse_backlight_config(&backlight_text);
-    let lighting_idle = parse_lighting_idle(&backlight_text);
 
     let battery_text = device::console_query_text(
         &mut port,
@@ -1056,15 +1126,20 @@ pub fn read_config() -> Result<KeyboardConfig> {
 
     let wireless = query_wireless_on_port(&mut port)?;
 
-    let crash_text = device::console_query_text(
-        &mut port,
-        "crash\r",
-        |s| parse_crash_log(s).is_some() || is_error_or_usage_line(s),
-        false,
-    )?;
-    let crash_log = parse_crash_log(&crash_text);
+    let crash_log = if diag_crash {
+        let crash_text = device::console_query_text(
+            &mut port,
+            "crash\r",
+            |s| parse_crash_log(s).is_some() || is_error_or_usage_line(s),
+            false,
+        )?;
+        parse_crash_log(&crash_text)
+    } else {
+        Some(CrashLogStatus::Unavailable)
+    };
 
     Ok(KeyboardConfig {
+        features,
         display_key_labels,
         display,
         logo,
@@ -1749,6 +1824,7 @@ mod tests {
 info\r\n\
 M4 0.58.0 (RMK 0.9 + BLE); stack 15980/24576 free\r\n\
 diag: crash,logs\r\n\
+feat: radio,display,backlight\r\n\
 usb: Configured\r\n\
 output: USB; radio: off\r\n";
         let info = parse_firmware_info(modern).expect("valid modern info");
@@ -1756,17 +1832,27 @@ output: USB; radio: off\r\n";
         assert_eq!(info.stack_free, Some(15980));
         assert_eq!(info.stack_total, Some(24576));
         assert_eq!(info.diag, Some(DiagFeatures { crash: true, logs: true, console: false }));
+        assert_eq!(
+            info.features,
+            Some(FirmwareFeatures { ble: false, radio: true, display: true, backlight: true, spectrum: false })
+        );
         assert_eq!(info.usb_state.as_deref(), Some("Configured"));
         assert_eq!(info.output.as_deref(), Some("USB"));
         assert_eq!(info.radio_summary.as_deref(), Some("off"));
 
-        let none_diag = "M4 0.58.0 (RMK 0.9 + BLE); stack 16000/24576 free\r\ndiag: none\r\nusb: Suspended\r\n";
+        let none_diag =
+            "M4 0.58.0 (RMK 0.9 + BLE); stack 16000/24576 free\r\ndiag: none\r\nfeat: none\r\nusb: Suspended\r\n";
         let info_none = parse_firmware_info(none_diag).expect("valid diag:none info");
         assert_eq!(info_none.diag, Some(DiagFeatures { crash: false, logs: false, console: false }));
+        assert_eq!(
+            info_none.features,
+            Some(FirmwareFeatures { ble: false, radio: false, display: false, backlight: false, spectrum: false })
+        );
 
         let legacy = "M4 0.56.0 (RMK 0.9 + BLE); stack 15276/57916 free\r\nusb: Configured\r\n";
         let info_old = parse_firmware_info(legacy).expect("valid legacy info");
         assert_eq!(info_old.diag, None);
+        assert_eq!(info_old.features, None);
         assert_eq!(info_old.usb_state.as_deref(), Some("Configured"));
     }
 

@@ -1,7 +1,17 @@
 # Changelog
 
-All notable user-facing changes to Ctrl87 Flasher are documented here.
+All notable user-facing changes to Ctrl87 Companion are documented here.
 Each release section (`## [vX.Y.Z]`) is published automatically as the GitHub Release notes.
+
+## [v1.9.0] - 2026-12-28
+
+### Highlights
+
+- **Renamed to Ctrl87 Companion:** Updated the app name, Flatpak ID (`io.github.jacerle.Ctrl87Companion`), udev rules (`70-ctrl87-companion.rules`), and shared config paths to reflect live configuration, audio spectrum streaming, and multi-platform support alongside flashing.
+- **Android Companion App:** Added a native Android app (`android/`) supporting live keyboard configuration and audio spectrum streaming over Bluetooth LE (`Ctrl87VendorService`) and USB-OTG, capturing device audio output without screen-share prompts.
+- **Spectrum v2 & Per-Key Audio Visualizer:** Consolidated seven on-device visualizers (**Spectrum Bars**, **Winamp Mirror**, **Audio Fire**, **Oscilloscope**, **Milkdrop**, **Matrix Rain**, and **Headbopper**) with selectable colour themes managed in the Asset Manager (`spectrum.json`), per-key RGB and dual (`screen`, `keys`, `both`) output targets, and beat-reactive effects.
+- **GNOME Shell Extension Preferences:** Updated the GNOME Quick Settings extension with customizable visible-style toggles (`prefs.js`), output target selection, and a screen-sleep timer.
+- **Firmware Feature Gating & Cross-Process Locking:** Live configuration controls now adapt automatically to firmware build-time feature flags (`feat:` line). Added a shared console lock (`$XDG_RUNTIME_DIR/ctrl87/console.lock`) so background spectrum streaming yields cleanly during console queries across both the host CLI and Flatpak, plus a Configuration loading indicator.
 
 ## [v1.8.0] - 2026-12-22
 
